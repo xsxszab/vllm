@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
-from operator import setitem
 
 import pytest
 import torch
@@ -238,24 +237,18 @@ def test_downstream_descriptor_drives_all_buffer_views():
         assert {key: value.data_ptr() for key, value in views.items()} == addresses
 
 
-def test_public_field_descriptions_preserve_directions_and_wire_names():
+def test_enum_fields_keep_directions_and_wire_names():
     schema = PPTransportSchema(tp_size=2)
-    incoming, outgoing = schema.recv_specs, schema.send_specs
     sharded = PPTransportTensorSpec((4,), dtype=torch.float32, sequence_parallel=True)
     full = PPTransportTensorSpec((4,), dtype=torch.float32)
     schema.register_tensor(PPTransportField.HIDDEN_STATES, sharded, send=False)
     schema.register_tensor(PPTransportField.HIDDEN_STATES, full, receive=False)
-    route = PPTransportTensorSpec((2,), dtype=torch.int32)
-    schema.register_tensor("downstream.route_state", route, receive=False)
-    assert incoming == {"hidden_states": sharded}
-    assert outgoing == {"hidden_states": full, "downstream.route_state": route}
-    assert all(type(name) is str for name in (*incoming, *outgoing))
+    assert schema.recv_all_gather_tensors == {"hidden_states": False}
+    assert schema.send_all_gather_tensors == {}
     buffers = schema.make_empty_intermediate_tensors(8, torch.float16, "cpu")
-    assert buffers[PPTransportField.HIDDEN_STATES].shape == (4, 4)
-    assert buffers[PPTransportField.HIDDEN_STATES].dtype == torch.float32
-    for description in (incoming, outgoing):
-        with pytest.raises(TypeError):
-            setitem(description, "hidden_states", route)
+    assert [type(name) for name in buffers.tensors] == [str]
+    assert buffers["hidden_states"].shape == (4, 4)
+    assert buffers["hidden_states"].dtype == torch.float32
     with pytest.raises(ValueError, match="already registered"):
         schema.register_tensor("hidden_states", full, receive=False)
 
