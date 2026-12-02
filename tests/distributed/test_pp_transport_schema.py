@@ -60,6 +60,7 @@ def _run_pp2_tp2_transport(rank: int, init_method: str):
                 8, torch.float32, torch.device("cpu")
             )
             addresses = {key: tensor.data_ptr() for key, tensor in buffers.items()}
+            sp_keys = {*sharded_fields, "downstream.route_state"}
             for step, (num_tokens, padded_tokens) in enumerate(
                 ((5, 8), (1, 8), (2, 2))
             ):
@@ -67,8 +68,8 @@ def _run_pp2_tp2_transport(rank: int, init_method: str):
                 for index, key in enumerate(
                     ("hidden_states", "residual", "downstream.route_state")
                 ):
-                    sharded = key in sharded_fields or key == "downstream.route_state"
-                    rows = (padded_tokens + 1) // 2 if sharded else num_tokens
+                    sharded = key in sp_keys
+                    rows = cdiv(padded_tokens, 2) if sharded else num_tokens
                     lane_offset = lane * 100 if sharded else 0
                     expected[key] = (
                         torch.arange(rows * 4, dtype=torch.float32).reshape(rows, 4)
@@ -80,7 +81,7 @@ def _run_pp2_tp2_transport(rank: int, init_method: str):
                     output = IntermediateTensors(
                         {
                             key: value
-                            if key in sharded_fields or key == "downstream.route_state"
+                            if key in sp_keys
                             else torch.nn.functional.pad(
                                 value, (0, 0, 0, padded_tokens - num_tokens), value=-1
                             )

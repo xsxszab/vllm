@@ -254,23 +254,17 @@ Full tensors retain TP slice-send/all-gather. A field marked
 travels directly to the matching TP lane. Adjacent stages must use the same
 per-field layouts, TP ordering and padded token count. The schema does not
 perform a model's SP collectives or enable SP+PP for an unsupported model.
-At TP=1, SP fields use full-tensor receive padding rules.
+At TP=1, SP fields follow the full-tensor rules. SP fields with ubatching/DBO
+are unsupported. Undeclared fields, including all fields of models without a
+schema, use the full-tensor layout.
 
 MRV2 shares per-field views across profiling, capture and execution. CUDA graph
 replay preserves each output field's captured shape and persistent addresses.
-Transport selection is independent of the schema. Under `VLLM_PP_TRANSPORT=auto`,
-the copy-engine backend checks its own platform and parallelism requirements;
-if unavailable, tensor-dict communication uses the device process group
-(NCCL on CUDA, HCCL on Ascend). Forcing `copy_engine` reports unsupported
-configurations from that backend. SP bindings with ubatching/DBO are unsupported.
-Undeclared fields, including all fields of models without a schema, use the
-full-tensor layout.
+Transport selection (`VLLM_PP_TRANSPORT`) is independent of the schema.
 
 Downstream workers that override PP communication must forward the schema's
 `send_all_gather_tensors` and `recv_all_gather_tensors` to the corresponding
-`GroupCoordinator` tensor-dict calls along with the TP group. Those calls use
-the platform's device process group; `VLLM_PP_TRANSPORT=nccl` bypasses copy-engine
-selection without changing an Ascend process group's HCCL backend.
+`GroupCoordinator` tensor-dict calls along with the TP group.
 
 The NVIDIA DeepSeek V4 implementation declares its multi-stream hidden state
 with shape `(hc_mult, hidden_size)`. It retains its existing full-tensor PP
@@ -288,13 +282,10 @@ The schema can be subclassed directly. A tensor descriptor can override
 `allocate` to return a view into an existing model-owned receive buffer.
 For stages with different incoming and outgoing fields, use `send=False`
 for incoming-only fields and `receive=False` for outgoing-only fields.
-Pass `recv_all_gather_tensors` / `send_all_gather_tensors` to the respective
-tensor-dict channel operations. Adjacent stage descriptors must agree at each
-boundary. Configure all fields before allocating buffers or capturing graphs.
+Configure all fields before allocating buffers or capturing graphs.
 
 These extension points cover tensor layouts and buffers. Cache gather/scatter,
 state synchronization and device collectives remain downstream responsibilities.
-NPU integration requires downstream validation.
 
 ## Development Philosophy
 

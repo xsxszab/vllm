@@ -3,7 +3,6 @@
 from typing import TYPE_CHECKING
 
 import pytest
-import torch
 
 from vllm import ModelRegistry, SamplingParams
 from vllm.config.cache import CacheConfig
@@ -13,6 +12,7 @@ from vllm.distributed.pp_transport.schema import (
     PPTransportTensorSpec,
 )
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -64,14 +64,7 @@ class Qwen3PPTransportForCausalLM(Qwen3ForCausalLM):
             input_ids, positions, intermediate_tensors, inputs_embeds
         )
         if isinstance(output, IntermediateTensors):
-            rows = (num_tokens + tp_group.world_size - 1) // tp_group.world_size
-            hidden = torch.nn.functional.pad(
-                output["hidden_states"],
-                (0, 0, 0, rows * tp_group.world_size - num_tokens),
-            )
-            output["hidden_states"] = hidden.narrow(
-                0, tp_group.rank_in_group * rows, rows
-            ).contiguous()
+            output["hidden_states"] = sequence_parallel_chunk(output["hidden_states"])
         return output
 
 
