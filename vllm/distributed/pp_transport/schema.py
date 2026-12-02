@@ -5,6 +5,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from types import MappingProxyType
 
 import torch
 
@@ -15,6 +16,7 @@ from vllm.utils.math_utils import cdiv
 class PPTransportField(StrEnum):
     HIDDEN_STATES = "hidden_states"
     RESIDUAL = "residual"
+    POSITIONS = "pp_positions"
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,16 @@ class PPTransportSchema:
             self._recv_specs[name] = spec
         if send:
             self._send_specs[name] = spec
+
+    @property
+    def recv_specs(self) -> Mapping[str, PPTransportTensorSpec]:
+        """Read-only live view of explicitly registered receive fields."""
+        return MappingProxyType(self._recv_specs)
+
+    @property
+    def send_specs(self) -> Mapping[str, PPTransportTensorSpec]:
+        """Read-only live view of explicitly registered send fields."""
+        return MappingProxyType(self._send_specs)
 
     def _sharded(self, specs: dict[str, PPTransportTensorSpec]) -> dict[str, bool]:
         """SP fields at TP>1: each TP lane sends its own rows, without all-gather."""

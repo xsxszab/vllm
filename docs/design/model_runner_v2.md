@@ -232,7 +232,7 @@ their output fields in the existing `IntermediateTensors` container.
 The token count includes the runner's padding. Shapes exclude the token
 dimension; an explicit `dtype` overrides the runner's requested dtype.
 
-### Selecting fields
+### Selecting and inspecting fields
 
 `PPTransportField` provides common names for model initialization:
 
@@ -240,12 +240,26 @@ dimension; an explicit `dtype` overrides the runner's requested dtype.
 | --- | --- |
 | `PPTransportField.HIDDEN_STATES` | `hidden_states` |
 | `PPTransportField.RESIDUAL` | `residual` |
+| `PPTransportField.POSITIONS` | `pp_positions` |
 
 Choose fields by using enum members as schema keys. Custom model and downstream
 fields can use string keys.
 Enum keys are normalized to plain strings when registered, preserving existing
-tensor-dict wire names. A declaration does not filter the model's outputs: the
-model still chooses which tensors to return in `IntermediateTensors`.
+tensor-dict wire names.
+
+The schema exposes `recv_specs` and `send_specs` as read-only live mappings
+from field names to `PPTransportTensorSpec`. Each direction describes its own
+shape, optional dtype and SP layout:
+
+```python
+for name, spec in self.pp_transport_schema.recv_specs.items():
+    print(name, spec.shape, spec.dtype, spec.sequence_parallel)
+```
+
+Use `register_tensor()` to change the declarations. The mappings include only
+explicitly registered fields, not legacy fields handled by the full-layout
+fallback. A declaration does not filter the model's outputs: the model still
+chooses which tensors to return in `IntermediateTensors`.
 
 ### Layouts and compatibility
 
@@ -286,6 +300,8 @@ Configure all fields before allocating buffers or capturing graphs.
 
 These extension points cover tensor layouts and buffers. Cache gather/scatter,
 state synchronization and device collectives remain downstream responsibilities.
+`vllm.distributed.pp_transport.ops` contains the tensor-copy helper used by
+CUDA graph capture and replay.
 
 ## Development Philosophy
 
