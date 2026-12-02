@@ -675,6 +675,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         model_state: ModelState,
         input_buffers: InputBuffers,
         intermediate_tensors: IntermediateTensors | None,
+        pp_transport_schema: PPTransportSchema,
         block_tables: BlockTables,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
@@ -685,7 +686,6 @@ class ModelCudaGraphManager(CudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
-        pp_schema = getattr(model, "pp_transport_schema", PPTransportSchema())
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
 
@@ -781,8 +781,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                     model_inputs["input_ids"] = None
                 model_inputs["inputs_embeds"] = None
                 assert intermediate_tensors is not None
-                model_inputs["intermediate_tensors"] = pp_schema.prepare_inputs(
-                    intermediate_tensors, num_tokens
+                model_inputs["intermediate_tensors"] = (
+                    pp_transport_schema.prepare_inputs(intermediate_tensors, num_tokens)
                 )
 
             if desc.num_ubatches > 1:

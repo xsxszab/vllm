@@ -29,7 +29,6 @@ class PPTransportTensorSpec:
     sequence_parallel: bool = False
 
     def num_rows(self, num_tokens: int, tp_size: int) -> int:
-        """Override for device-specific token padding, shared by all buffer views."""
         return cdiv(num_tokens, tp_size) if self.sequence_parallel else num_tokens
 
     def allocate(
@@ -41,6 +40,9 @@ class PPTransportTensorSpec:
             dtype=self.dtype or dtype,
             device=device,
         )
+
+
+_FULL_LAYOUT = PPTransportTensorSpec()
 
 
 class PPTransportSchema:
@@ -83,28 +85,23 @@ class PPTransportSchema:
         if send:
             self._send_specs[name] = spec
 
+    def _sharded(self, specs: dict[str, PPTransportTensorSpec]) -> dict[str, bool]:
+        """SP fields at TP>1: each TP lane sends its own rows, without all-gather."""
+        if self.tp_size == 1:
+            return {}
+        return {key: False for key, spec in specs.items() if spec.sequence_parallel}
+
     @property
     def has_sequence_parallel_tensors(self) -> bool:
-        return self.tp_size > 1 and any(
-            spec.sequence_parallel
-            for spec in (*self._recv_specs.values(), *self._send_specs.values())
-        )
+        return bool(self.recv_all_gather_tensors or self.send_all_gather_tensors)
 
     @property
     def recv_all_gather_tensors(self) -> dict[str, bool]:
-        return {
-            key: False
-            for key, spec in self._recv_specs.items()
-            if spec.sequence_parallel
-        }
+        return self._sharded(self._recv_specs)
 
     @property
     def send_all_gather_tensors(self) -> dict[str, bool]:
-        return {
-            key: False
-            for key, spec in self._send_specs.items()
-            if spec.sequence_parallel
-        }
+        return self._sharded(self._send_specs)
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -120,14 +117,10 @@ class PPTransportSchema:
         self, tensors: IntermediateTensors, num_tokens: int
     ) -> IntermediateTensors:
         """Trim full fields while retaining the padded rows of SP fields."""
-        views = {}
-        for key, tensor in tensors.items():
-            spec = self._send_specs.get(key, PPTransportTensorSpec())
-            if spec.sequence_parallel and self.tp_size > 1:
-                views[key] = tensor
-            else:
-                views[key] = tensor[: spec.num_rows(num_tokens, self.tp_size)]
-        return IntermediateTensors(views)
+        sharded = self.send_all_gather_tensors
+        return IntermediateTensors(
+            {k: v if k in sharded else v[:num_tokens] for k, v in tensors.items()}
+        )
 
     def prepare_inputs(
         self,
@@ -138,9 +131,10 @@ class PPTransportSchema:
         num_received_tokens: int | None = None,
     ) -> IntermediateTensors:
         """Use the same per-field views during profiling, capture and execution."""
+        sharded_keys = self.recv_all_gather_tensors
         views = {}
         for key, buffer in buffers.items():
-            spec = self._recv_specs.get(key, PPTransportTensorSpec())
+            spec = self._recv_specs.get(key, _FULL_LAYOUT)
             num_rows = spec.num_rows(num_tokens, self.tp_size)
             if num_rows > buffer.shape[0]:
                 raise ValueError(f"PP input exceeds buffer capacity: {key}")
@@ -149,13 +143,12 @@ class PPTransportSchema:
                 continue
 
             source = received[key]
-            sharded = spec.sequence_parallel and self.tp_size > 1
+            sharded = key in sharded_keys
             if sharded and source.shape[0] != num_rows:
                 raise ValueError(f"SP PP stages must use matching padding for {key}")
-            copy_tokens = num_tokens
+            copy_rows = num_rows
             if not sharded and num_received_tokens is not None:
-                copy_tokens = num_received_tokens
-            copy_rows = spec.num_rows(copy_tokens, self.tp_size)
+                copy_rows = num_received_tokens
             source = source[:copy_rows]
             if source.shape != (copy_rows, *view.shape[1:]):
                 raise ValueError(f"Invalid PP input shape for {key}: {source.shape}")
