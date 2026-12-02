@@ -101,6 +101,7 @@ def _run_pp2_tp2_transport(rank: int, init_method: str):
                         all_gather_group=tp_group,
                         all_gather_tensors=transport.recv_all_gather_tensors,
                     )
+                    assert tensors is not None
                     for handle in handles:
                         handle.wait()
                     # Replicated fields arrive as slices; lane-local fields do not.

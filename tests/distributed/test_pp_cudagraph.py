@@ -82,6 +82,7 @@ class PPTransportWorkerExtension:
         if get_pp_group().is_last_rank:
             return None
         manager = self.model_runner.cudagraph_manager
+        assert manager is not None
         return {
             desc.num_tokens: {key: tuple(value.shape) for key, value in output.items()}
             for desc, output in manager.captured_intermediate_tensors.items()
