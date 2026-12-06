@@ -179,6 +179,24 @@ class PPHandler:
         tensors = model.make_empty_intermediate_tensors(
             max_num_tokens, dtype, self.device
         )
+        if self.relay_positions:
+            tensors[PP_POSITIONS_KEY] = torch.zeros(
+                (max_num_tokens, num_position_dims),
+                dtype=torch.int64,
+                device=self.device,
+            )
+        if self.upstream_aux_keys:
+            from vllm.model_executor.models.interfaces import get_eagle_decoder
+
+            decoder = cast(torch.nn.Module, get_eagle_decoder(model))
+            # Taps of the residual stream, laid out like the hidden states.
+            num_rows = tensors["hidden_states"].shape[0]
+            for key in self.upstream_aux_keys:
+                tensors[key] = torch.zeros(
+                    (num_rows, decoder.config.hidden_size),
+                    dtype=dtype,
+                    device=self.device,
+                )
         # A model declares a tensor sequence parallel by allocating one TP
         # rank's rows of it.
         rows = {k: t.shape[0] for k, t in tensors.items()}
@@ -190,22 +208,6 @@ class PPHandler:
             assert all(rows[k] == sp_rows for k in self.sequence_parallel), (
                 f"Intermediate tensors of {rows} rows for {max_num_tokens} tokens"
             )
-        if self.relay_positions:
-            tensors[PP_POSITIONS_KEY] = torch.zeros(
-                (max_num_tokens, num_position_dims),
-                dtype=torch.int64,
-                device=self.device,
-            )
-        if self.upstream_aux_keys:
-            from vllm.model_executor.models.interfaces import get_eagle_decoder
-
-            decoder = cast(torch.nn.Module, get_eagle_decoder(model))
-            for key in self.upstream_aux_keys:
-                tensors[key] = torch.zeros(
-                    (max_num_tokens, decoder.config.hidden_size),
-                    dtype=dtype,
-                    device=self.device,
-                )
         return tensors
 
     def send_positions(
@@ -302,16 +304,21 @@ class PPHandler:
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """Turn the last stage's model output, which carries only the aux hidden
         states this stage took, into the full list the speculator reads. Call it
-        once per forward."""
+        once per forward. Earlier stages' sequence-parallel aux hidden states
+        are gathered here, all at once."""
         if isinstance(model_output, tuple):
             hidden_states, aux_hidden_states = model_output
         else:
             hidden_states, aux_hidden_states = model_output, []
         if self.upstream_aux_keys:
             assert intermediate_tensors is not None
-            aux_hidden_states = [
-                intermediate_tensors[key] for key in self.upstream_aux_keys
-            ] + aux_hidden_states
+            upstream = [intermediate_tensors[key] for key in self.upstream_aux_keys]
+            if self.upstream_aux_keys[0] in self.sequence_parallel:
+                packed = get_tp_group().all_gather(torch.cat(upstream, dim=-1), 0)
+                upstream = list(
+                    packed[: hidden_states.shape[0]].split(upstream[0].shape[-1], -1)
+                )
+            aux_hidden_states = upstream + aux_hidden_states
         if len(aux_hidden_states) != self.num_aux_hidden_states:
             raise RuntimeError(
                 f"The last PP stage has {len(aux_hidden_states)} aux hidden states "

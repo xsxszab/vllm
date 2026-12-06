@@ -117,8 +117,7 @@ def test_pp3_relay_delivers_every_tap_once_in_layer_order(monkeypatch, taps):
         group.is_first_rank, group.is_last_rank = rank == 0, rank == 2
         decoder = _ToyDecoder(start, end)
         decoder._set_aux_hidden_state_layers(taps)
-        handler = PPHandler.__new__(PPHandler)
-        handler.configure_aux_hidden_state_relay(SimpleNamespace(model=decoder))
+        handler = _pp_handler(SimpleNamespace(model=decoder))
         if received is not None:
             # The receive buffers are reserved for exactly these keys.
             assert set(received.tensors) - {"hidden_states"} == set(
@@ -147,8 +146,7 @@ def test_last_stage_missing_its_own_taps_fails(monkeypatch):
     monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
     decoder = _ToyDecoder(3, 6)
     decoder._set_aux_hidden_state_layers((0, 3, 6))
-    handler = PPHandler.__new__(PPHandler)
-    handler.configure_aux_hidden_state_relay(SimpleNamespace(model=decoder))
+    handler = _pp_handler(SimpleNamespace(model=decoder))
     received = IntermediateTensors(
         {key: torch.zeros(1) for key in handler.upstream_aux_keys}
     )
@@ -293,6 +291,7 @@ def _pp_handler(target):
     handler = PPHandler.__new__(PPHandler)
     handler.device = torch.device("cpu")
     handler.relay_positions = False
+    handler.sequence_parallel = frozenset()
     handler.configure_aux_hidden_state_relay(target)
     return handler
 
@@ -304,13 +303,10 @@ def test_minimax_pp2_preserves_ordered_global_aux_taps(minimax_pp_stage, taps):
         None, first(None, None, None, _pp_aux_state(7))
     )
     last, target = minimax_pp_stage(3, 6, taps)
-    reserved = _pp_handler(target).allocate_intermediate_tensors(
-        target, torch.float32, 2, 0
-    )
+    handler = _pp_handler(target)
+    reserved = handler.allocate_intermediate_tensors(target, torch.float32, 2, 0)
     assert set(sent.tensors) == set(reserved.tensors)
-    output, aux = _pp_handler(target).add_upstream_aux_hidden_states(
-        sent, last(None, None, sent)
-    )
+    output, aux = handler.add_upstream_aux_hidden_states(sent, last(None, None, sent))
     torch.testing.assert_close(output, _pp_aux_state(_expected_aux_value(6)))
     for hidden, tap in zip(aux, taps, strict=True):
         torch.testing.assert_close(hidden, _pp_aux_state(_expected_aux_value(tap)))

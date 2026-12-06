@@ -1616,13 +1616,6 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             self._maybe_add_hidden_state(
                 aux_hidden_states, self.end_layer, hidden_states, residual
             )
-            if self.use_sequence_parallel and aux_hidden_states:
-                # The runner hands earlier stages' aux hidden states to the
-                # speculator as received, so they cross stages unsharded.
-                packed = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))
-                aux_hidden_states = list(
-                    packed[:num_tokens].split(hidden_states.shape[-1], dim=-1)
-                )
             return IntermediateTensors(
                 {
                     "hidden_states": hidden_states,

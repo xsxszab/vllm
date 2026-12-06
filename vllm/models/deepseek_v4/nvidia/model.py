@@ -1050,7 +1050,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     hidden_states, residual, post_mix, res_mix
                 )
                 aux_hidden_state = aux_recon.mean(dim=1)
-                if self.use_sequence_parallel:
+                # Earlier stages send their rows on; the runner gathers them.
+                if self.use_sequence_parallel and get_pp_group().is_last_rank:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
                 final_aux_recon = aux_recon

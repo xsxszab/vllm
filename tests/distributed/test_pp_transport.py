@@ -264,11 +264,13 @@ class PPTransportWorker:
         stage padded to and also when the transport received in place; a
         whole tensor keeps its first rows. The model's input views take those
         rows. The PP handler tells the sequence-parallel tensor from the rows
-        the model allocates."""
+        the model allocates; an earlier stage's aux hidden state is laid out
+        like the hidden states, and the last stage gathers it whole."""
         if self.rank >= pp_size * tp_size:
             return
         self._init(pp_size, port, tp_size)
         # Imported here, as the actor's other vLLM modules.
+        from vllm.model_executor.models.interfaces import EagleModelMixin
         from vllm.model_executor.models.utils import (
             make_empty_intermediate_tensors_factory,
         )
@@ -278,18 +280,25 @@ class PPTransportWorker:
         try:
             tp_rank = get_tp_group().rank_in_group
             handler = PPHandler(4, 0, torch.device("cuda"))
+            aux = "aux_hidden_states_0"
+            handler.upstream_aux_keys, handler.num_aux_hidden_states = (aux,), 1
+
+            class Decoder(EagleModelMixin):
+                config = SimpleNamespace(hidden_size=8)
+
             model = SimpleNamespace(
+                model=Decoder(),
                 make_empty_intermediate_tensors=make_empty_intermediate_tensors_factory(
                     ["hidden_states"],
                     8,
                     {"positions": torch.empty(0, 8)},
                     sequence_parallel=True,
-                )
+                ),
             )
             persistent = handler.allocate_intermediate_tensors(
                 model, torch.float32, 64, 1
             )
-            assert handler.sequence_parallel == {"hidden_states"}
+            assert handler.sequence_parallel == {"hidden_states", aux}
             for case in COPY_RECEIVED_CASES:
                 num_tokens, sent_padded, padded, in_place = case
                 # Row i of the previous stage's batch holds i, padding holds -1.
@@ -298,10 +307,10 @@ class PPTransportWorker:
                 batch[num_tokens:] = -1
                 batch = batch[:, None].repeat(1, 8)
                 # It sends its TP rank's rows, cut to the tokens.
+                rows_sent = batch[tp_rank * sent_rows :][:sent_rows][:num_tokens]
                 received = {
-                    "hidden_states": batch[tp_rank * sent_rows :][:sent_rows][
-                        :num_tokens
-                    ],
+                    "hidden_states": rows_sent,
+                    aux: rows_sent,
                     "positions": batch[:num_tokens],
                 }
                 for dst in persistent.tensors.values():
@@ -324,6 +333,11 @@ class PPTransportWorker:
                 inputs = handler.intermediate_tensor_inputs(persistent, padded)
                 assert inputs["hidden_states"].shape[0] == rows, case
                 assert inputs["positions"].shape[0] == padded, case
+                _, (gathered,) = handler.add_upstream_aux_hidden_states(
+                    inputs, torch.zeros(padded, 8, device="cuda")
+                )
+                assert gathered.shape[0] == padded, case
+                assert torch.equal(gathered[:num_tokens], batch[:num_tokens]), case
         finally:
             self._teardown()
 

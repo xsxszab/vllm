@@ -1344,13 +1344,6 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         if not get_pp_group().is_last_rank:
             if prefix_sum is not None:
                 hidden_states = hidden_states + prefix_sum
-            if self.use_sequence_parallel and aux_hidden_states:
-                # The runner hands earlier stages' aux hidden states to the
-                # speculator as received, so they cross stages unsharded.
-                packed_aux = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))
-                aux_hidden_states = list(
-                    packed_aux[:full_num_tokens].split(hidden_states.shape[-1], dim=-1)
-                )
             return IntermediateTensors(
                 {
                     "hidden_states": hidden_states,
