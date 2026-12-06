@@ -224,7 +224,6 @@ class DeepseekV32Attention(MLAAttention):
             self.use_shardq
             and vllm_config.attention_config.sparse_mla_shard_q_mode == "fuse_sp"
             and self.sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
             and vllm_config.attention_config.hisparse_config is None
         )
