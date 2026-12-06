@@ -149,21 +149,14 @@ def use_kimi_k3_sequence_parallel(vllm_config: VllmConfig) -> bool:
     """Select Kimi K3's model-level sequence parallel path.
 
     DeepGEMM MegaMoE requires distinct token shards on the TP/EP ranks, so it
-    uses sequence parallelism with or without PP. Other MoE backends use it
-    only for DP without PP.
+    always uses sequence parallelism. Other MoE backends use it only for DP.
     """
     parallel_config = vllm_config.parallel_config
     use_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
     return (
         parallel_config.enable_expert_parallel
         and parallel_config.tensor_parallel_size > 1
-        and (
-            use_mega_moe
-            or (
-                parallel_config.pipeline_parallel_size == 1
-                and parallel_config.data_parallel_size > 1
-            )
-        )
+        and (use_mega_moe or parallel_config.data_parallel_size > 1)
     )
 
 
