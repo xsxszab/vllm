@@ -70,6 +70,10 @@ class AttentionBackend(ABC):
     # Can forward() run with key/value omitted after a fused op wrote the cache?
     supports_kv_cache_update_bypass: bool = False
 
+    # Do the kernels keep dense KV pages (specs without head slots or packed
+    # content) exactly as the spec and KV cache layout lay them out?
+    dense_kv_pages_follow_spec: bool = False
+
     @staticmethod
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,

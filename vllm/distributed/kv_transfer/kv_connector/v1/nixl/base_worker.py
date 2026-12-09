@@ -448,19 +448,25 @@ class NixlBaseConnectorWorker:
             return empty, empty
         return np.concatenate(local_ids), np.concatenate(remote_ids)
 
-    def _compat_backend_name(self) -> str:
-        """Attention backend name folded into the compatibility hash.
+    def _compat_page_format(self) -> str:
+        """KV page format folded into the compatibility hash: `"dense"` for a
+        backend that keeps dense pages as their spec lays them out, which the
+        handshake's views then describe, else the backend name.
 
         Backends of indexer caches do not count: a model may build indexers on
         some layers only, so a PP stage may start on, or hold only, layers
         without one.
         """
-        indexer_layers = [
-            name
+        attn_specs = {
+            name: spec
             for group in self.kv_cache_config.kv_cache_groups
             for name, spec in group.kv_cache_specs.items()
             if isinstance(spec, AttentionSpec)
-            and spec.cache_role is SparseCacheRole.INDEXER
+        }
+        indexer_layers = [
+            name
+            for name, spec in attn_specs.items()
+            if spec.cache_role is SparseCacheRole.INDEXER
         ]
         layer_type = cast(type[Any], AttentionLayerBase)
         indexer_backends = {
@@ -469,11 +475,20 @@ class NixlBaseConnectorWorker:
                 self.vllm_config, layer_type, indexer_layers
             ).values()
         }
-        backends = [b for b in self.attn_backends if b not in indexer_backends]
+        dense = all(
+            spec.num_head_slots is None and spec.state_content_bytes is None
+            for name, spec in attn_specs.items()
+            if name not in indexer_layers
+        )
+        formats = [
+            "dense" if dense and b.dense_kv_pages_follow_spec else b.get_name()
+            for b in self.attn_backends
+            if b not in indexer_backends
+        ]
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
-            return ",".join(sorted({backend.get_name() for backend in backends}))
-        return backends[0].get_name()
+            return ",".join(sorted(set(formats)))
+        return formats[0]
 
     def _set_region_layers(self, region_layers: list[list[str]]) -> None:
         self.region_members: list[list[str]] = region_layers
@@ -1501,7 +1516,7 @@ class NixlBaseConnectorWorker:
         )
         self.compat_hash = compute_nixl_compatibility_hash(
             self.vllm_config,
-            self._compat_backend_name(),
+            self._compat_page_format(),
             transfer_mode=self._TRANSFER_MODE,
         )
 

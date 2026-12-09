@@ -702,6 +702,7 @@ def _kernel_block_sizes(
 
 class FlashInferBackend(AttentionBackend):
     supports_kv_cache_update_bypass: bool = True
+    dense_kv_pages_follow_spec: bool = True
 
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":

@@ -71,8 +71,9 @@ HB_NOTIF_PREFIX = "HB:"
 #      physical_blocks_per_group, and layer_num_kv_heads with each layer's
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
+#  20: Hash the KV page format instead of the attention backend name
 #
-NIXL_CONNECTOR_VERSION: int = 19
+NIXL_CONNECTOR_VERSION: int = 20
 
 
 @dataclass(slots=True)
@@ -166,7 +167,7 @@ def _get_speculative_compatibility_factors(
 
 def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
-    attn_backend_name: str,
+    kv_page_format: str,
     transfer_mode: str = "pull",
 ) -> str:
     """Compute compatibility hash for NIXL KV transfer.
@@ -177,8 +178,7 @@ def compute_nixl_compatibility_hash(
     Factors included:
     - vLLM version and NIXL connector version
     - Model architecture (name, dtype, KV heads, layers)
-    - KV cache format (dtype, sliding window)
-    - Attention backend
+    - KV cache format (dtype, sliding window, page format)
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
     - Push mode: the Mamba checkpoint backoff, when enabled
@@ -215,8 +215,8 @@ def compute_nixl_compatibility_hash(
         "num_kv_heads": model_config.get_total_num_kv_heads(),
         "head_size": model_config.get_head_size(),
         "num_hidden_layers": model_config.get_total_num_hidden_layers(),
-        # Attention backend and KV cache dtype affect memory layout
-        "attn_backend_name": attn_backend_name,
+        # The page format and KV cache dtype define the bytes of a page
+        "kv_page_format": kv_page_format,
         "cache_dtype": str(cache_config.cache_dtype),
         "is_hma_enabled": is_hma_enabled,
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
@@ -237,13 +237,13 @@ def compute_nixl_compatibility_hash(
     compat_hash = hash_factors(factors)
     logger.debug(
         "NIXL compatibility hash: %s (model=%s, dtype=%s, num_kv_heads=%d, "
-        "cache_dtype=%s, attn_backend=%s)",
+        "cache_dtype=%s, kv_page_format=%s)",
         compat_hash,
         factors["model"],
         factors["dtype"],
         factors["num_kv_heads"],
         factors["cache_dtype"],
-        attn_backend_name,
+        kv_page_format,
     )
     return compat_hash
 

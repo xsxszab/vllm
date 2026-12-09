@@ -5190,7 +5190,7 @@ def test_compatibility_hash_validation(
             )
         remote_hash = compute_nixl_compatibility_hash(
             remote_vllm_config,
-            decode_worker.backend_name,
+            decode_worker._compat_page_format(),
         )
 
     prefill_block_size = remote_vllm_config.cache_config.block_size
@@ -5246,6 +5246,45 @@ def test_compatibility_hash_validation(
             # Verify handshake returned agent mapping
             assert isinstance(result, dict)
             assert len(result) == 1
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_compatibility_hash_across_dense_page_backends(default_vllm_config, dist_init):
+    """Backends that keep dense KV pages as their spec lays them out hash
+    alike: the views advertised in the handshake describe their pages."""
+    block_size = maybe_update_block_size(16)
+    hashes = []
+    for backend in ("TRITON_ATTN", "FLEX_ATTENTION"):
+        vllm_config = create_vllm_config(
+            block_size=block_size, attention_backend=backend
+        )
+        model_config = vllm_config.model_config
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=model_config.get_total_num_kv_heads(),
+            head_size=model_config.get_head_size(),
+            dtype=model_config.dtype,
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=2,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+        )
+        worker = NixlConnectorWorker(vllm_config, backend, kv_cache_config)
+        try:
+            assert worker.backend_name == backend
+            shape = compute_layer_kv_cache_shape_bytes(spec, kv_cache_config.num_blocks)
+            cache = torch.zeros(
+                *shape, dtype=torch.int8, device=current_platform.device_type
+            ).view(spec.dtype)
+            worker.register_kv_caches({"layer0": cache})
+            hashes.append(worker.compat_hash)
+        finally:
+            worker.shutdown()
+    assert hashes[0] == hashes[1]
 
 
 @pytest.mark.parametrize(
