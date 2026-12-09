@@ -21,6 +21,7 @@ import queue
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Callable
 from typing import NamedTuple
 
 import zmq
@@ -153,6 +154,7 @@ class KVConnectorChannelReceiver:
             socket.connect(address)
         self._incoming = queue.SimpleQueue[KVReport]()
         self._streams = KVReportStreams()
+        self._wake: Callable[[], None] | None = None
         threading.Thread(
             target=self._run, args=(socket,), daemon=True, name="KVConnectorChannel"
         ).start()
@@ -164,6 +166,15 @@ class KVConnectorChannelReceiver:
             except zmq.ContextTerminated:
                 return
             self._incoming.put(report)
+            if (wake := self._wake) is not None:
+                self._wake = None
+                wake()
+
+    def wake_on_report(self, wake: Callable[[], None]) -> bool:
+        """Have the receiver thread call `wake` when the next report arrives.
+        Returns False if a report has already arrived; `wake` may still run."""
+        self._wake = wake
+        return self._incoming.empty()
 
     def take(self, fence: dict[int, int] | None = None) -> list[KVConnectorOutput]:
         """Reports to apply with a step output whose fence is `fence`, waiting

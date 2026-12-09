@@ -1416,6 +1416,9 @@ _INPUTS_HANDLED_DURING_STEP = (
 _INPUT_SPIN_DURATION_S = 1.0
 # With a free batch slot, how often to check for new requests after spinning.
 _INPUT_POLL_INTERVAL_S = 0.001
+# While only waiting for KV transfers, how often to step anyway: workers stop
+# polling for transfer results one second after their last step.
+_KV_TRANSFER_STEP_S = 0.25
 
 
 class EngineCoreProc(EngineCore):
@@ -2016,10 +2019,35 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        if (
+            not model_executed
+            and self.scheduler.has_requests()
+            and not self._wait_for_kv_transfers()
+        ):
             time.sleep(0.001)
 
         return model_executed
+
+    def _wait_for_kv_transfers(self) -> bool:
+        """When nothing can be scheduled until a KV transfer reports, wait for
+        a report or a client request instead of stepping."""
+        if (
+            self.kv_channel is None
+            or self.vllm_config.parallel_config.data_parallel_size > 1
+            or not self.scheduler.waits_only_for_kv_transfers()
+        ):
+            return False
+        wake = partial(
+            self.input_queue.put_nowait, (EngineCoreRequestType.WAKEUP, None)
+        )
+        if self.kv_channel.wake_on_report(wake):
+            with get_watch_dog().disable():
+                try:
+                    request = self.input_queue.get(timeout=_KV_TRANSFER_STEP_S)
+                except queue.Empty:
+                    return True
+            self._handle_client_request(*request)
+        return True
 
     def _notify_idle_state_callbacks(self) -> None:
         while self._idle_state_callbacks:

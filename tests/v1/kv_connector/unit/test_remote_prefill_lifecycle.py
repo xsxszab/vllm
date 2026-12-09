@@ -426,6 +426,36 @@ def test_pending_kv_transfers_while_aborted_load_in_flight():
     assert not scheduler.schedule().has_pending_kv_transfers
 
 
+def test_waits_only_for_kv_transfers():
+    """Nothing can be scheduled while every request waits for its async load;
+    a request that can run, or a load that finished, needs a step."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    loading = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.add_request(loading)
+    scheduler_output = scheduler.schedule()
+    assert loading.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.waits_only_for_kv_transfers()
+
+    local = create_request(block_size=block_size, num_tokens=block_size * 2)
+    scheduler.add_request(local)
+    assert not scheduler.waits_only_for_kv_transfers()
+    scheduler.finish_requests(local.request_id, RequestStatus.FINISHED_ABORTED)
+    # Workers must still be told that the request finished.
+    assert not scheduler.waits_only_for_kv_transfers()
+    scheduler.schedule()
+    assert scheduler.waits_only_for_kv_transfers()
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(reqs=[], finished_recving={loading.request_id}),
+    )
+    assert not scheduler.waits_only_for_kv_transfers()
+
+
 def test_interleaved_lifecycle():
     """Test Remote Prefills Work Well With Other Requests."""
     vllm_config = create_vllm_config()

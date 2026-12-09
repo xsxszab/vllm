@@ -3657,6 +3657,26 @@ class Scheduler(SchedulerInterface):
     def should_schedule(self) -> bool:
         return self._idle_step is None and self.has_requests()
 
+    def waits_only_for_kv_transfers(self) -> bool:
+        # Every remaining request waits for an async KV load or holds blocks for
+        # a send, and workers poll for their results.
+        return (
+            not (self.running or self.waiting or self.async_kv_waiting)
+            and not (self.finished_req_ids or self.finished_recving_kv_req_ids)
+            and not self.dropped_streaming_updates
+            and all(
+                request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                for request in self.kv_holding_waiting
+            )
+            and self.connector is not None
+            and self.connector.supports_transfer_polling
+            and not self.connector.has_pending_push_work()
+            and not (
+                self.ec_connector is not None
+                and self.ec_connector.has_pending_push_work()
+            )
+        )
+
     def has_requests(self) -> bool:
         # Override the interface default to also keep the engine alive while a
         # connector still has pending push work (e.g. push-mode WRITE transfers

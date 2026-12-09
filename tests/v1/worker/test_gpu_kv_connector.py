@@ -255,6 +255,23 @@ def test_reports_reach_only_the_engine_core(monkeypatch: pytest.MonkeyPatch):
     stranger.close(linger=0)
 
 
+def test_channel_wakes_the_engine_core_on_a_report(monkeypatch: pytest.MonkeyPatch):
+    """An idle engine core waits for the next report; it does not wait while a
+    report it has not taken is there."""
+    connector, channel = _connector_with_channel(
+        monkeypatch, KVConnectorTransferResults(finished_recving={"a"})
+    )
+    woken = threading.Event()
+    assert channel.wake_on_report(woken.set)
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    fence = connector.poll()
+    assert woken.wait(timeout=60)
+    assert not channel.wake_on_report(woken.set)
+
+    [report] = channel.take(fence)
+    assert report.finished_recving == {"a"}
+
+
 def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch):
     """A connector may also report a load's completion in its worker metadata
     (e.g. OffloadingConnector's completed_jobs); the scheduler needs it in the

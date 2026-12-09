@@ -212,6 +212,11 @@ class SchedulerInterface(ABC):
         for an in-flight one."""
         return self.has_requests()
 
+    def waits_only_for_kv_transfers(self) -> bool:
+        """Whether nothing can be scheduled until a KV transfer result, which
+        workers report without a step, arrives."""
+        return False
+
     @property
     @abstractmethod
     def pause_state(self) -> PauseState:
