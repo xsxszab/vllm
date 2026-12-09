@@ -5654,9 +5654,19 @@ class _BackendRecordingNixlWrapper(FakeNixlWrapper):
     "extra_config, agent_backends, created_backends, prog_thread",
     [
         # No UCX params: the agent config creates the backends, as before.
-        ({}, ["UCX"], [], False),
+        ({}, ["UCX"], [], True),
+        ({"enable_prog_thread": False}, ["UCX"], [], False),
         (
             {"ucx_backend_params": {"ucx_error_handling_mode": "none"}},
+            [],
+            [("UCX", {"num_threads": "4", "ucx_error_handling_mode": "none"})],
+            True,
+        ),
+        (
+            {
+                "ucx_backend_params": {"ucx_error_handling_mode": "none"},
+                "enable_prog_thread": False,
+            },
             [],
             [("UCX", {"num_threads": "4", "ucx_error_handling_mode": "none"})],
             False,
@@ -5686,7 +5696,7 @@ def test_ucx_backend_params(
     dist_init, extra_config, agent_backends, created_backends, prog_thread
 ):
     """kv_connector_extra_config.ucx_backend_params reaches UCX's create_backend,
-    and only a UCX-only agent runs without NIXL's progress thread."""
+    and enable_prog_thread reaches the agent config."""
 
     def agent_config(
         backends=None, num_threads=0, capture_telemetry=False, enable_prog_thread=True

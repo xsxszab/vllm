@@ -78,6 +78,10 @@ vllm serve <MODEL> \
   }'
 ```
 
+#### NIXL progress thread
+
+By default each NIXL agent runs a progress thread that busy-polls, keeping more than one CPU core per worker busy, also while idle. The connector progresses its transfers itself when it checks them, so when KV moves over `cuda_ipc` or RDMA, `"kv_connector_extra_config":{"enable_prog_thread":false}` saves those cores without slowing transfers. Keep the thread for transports that stage GPU memory through host buffers, such as TCP: without it they take longer.
+
 #### Extensible KV cache
 
 The extensible KV cache (`--enable-extensible-kv-cache`) maps the KV cache with the driver's virtual memory API. Within a host, UCX can only reach that memory over NVLink through a CUDA fabric handle, which takes an IMEX channel; without one it falls back to TCP. So with NIXL on device memory and no channel, vLLM leaves the extensible KV cache off.

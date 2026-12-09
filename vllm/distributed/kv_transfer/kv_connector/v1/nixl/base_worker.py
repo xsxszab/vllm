@@ -667,19 +667,27 @@ class NixlBaseConnectorWorker:
         num_threads = vllm_config.kv_transfer_config.get_from_extra_config(
             "num_threads", self._DEFAULT_NUM_THREADS
         )
+        # NIXL's progress thread busy-polls a core. Without it, transfer checks
+        # and notification reads progress UCX: enough for cuda_ipc and RDMA,
+        # slower for transports staged through host memory, such as TCP.
+        prog_thread = bool(
+            self.kv_transfer_config.get_from_extra_config("enable_prog_thread", True)
+        )
         if nixl_agent_config is None:
             config = None
         else:
-            # Enable telemetry by default for NIXL 0.7.1 and above. Transfer
-            # checks and notification reads progress UCX, so a UCX-only agent
-            # runs without NIXL's progress thread, which busy-polls.
+            # Enable telemetry by default for NIXL 0.7.1 and above.
             config = (
-                nixl_agent_config(backends=self.nixl_backends, capture_telemetry=True)
+                nixl_agent_config(
+                    backends=self.nixl_backends,
+                    capture_telemetry=True,
+                    enable_prog_thread=prog_thread,
+                )
                 if len(non_ucx_backends) > 0
                 else nixl_agent_config(
                     num_threads=num_threads,
                     capture_telemetry=True,
-                    enable_prog_thread=False,
+                    enable_prog_thread=prog_thread,
                 )
             )
 
@@ -695,9 +703,7 @@ class NixlBaseConnectorWorker:
         self._nixl_backend_params: list[tuple[str, dict[str, str]]] = []
         if sleep_mode or explicit_backends:
             config = nixl_agent_config(
-                backends=[],
-                capture_telemetry=True,
-                enable_prog_thread=len(non_ucx_backends) > 0,
+                backends=[], capture_telemetry=True, enable_prog_thread=prog_thread
             )
         if config is not None and nixl_thread_sync_t is not None:
             # Handshake threads load remote agents while others post, and NIXL
