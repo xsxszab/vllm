@@ -670,11 +670,17 @@ class NixlBaseConnectorWorker:
         if nixl_agent_config is None:
             config = None
         else:
-            # Enable telemetry by default for NIXL 0.7.1 and above.
+            # Enable telemetry by default for NIXL 0.7.1 and above. Transfer
+            # checks and notification reads progress UCX, so a UCX-only agent
+            # runs without NIXL's progress thread, which busy-polls.
             config = (
                 nixl_agent_config(backends=self.nixl_backends, capture_telemetry=True)
                 if len(non_ucx_backends) > 0
-                else nixl_agent_config(num_threads=num_threads, capture_telemetry=True)
+                else nixl_agent_config(
+                    num_threads=num_threads,
+                    capture_telemetry=True,
+                    enable_prog_thread=False,
+                )
             )
 
         # Extra UCX backend init params, e.g. {"ucx_error_handling_mode": "none"}.
@@ -688,7 +694,11 @@ class NixlBaseConnectorWorker:
         # Backends to create on each agent, with their params.
         self._nixl_backend_params: list[tuple[str, dict[str, str]]] = []
         if sleep_mode or explicit_backends:
-            config = nixl_agent_config(backends=[], capture_telemetry=True)
+            config = nixl_agent_config(
+                backends=[],
+                capture_telemetry=True,
+                enable_prog_thread=len(non_ucx_backends) > 0,
+            )
         if config is not None and nixl_thread_sync_t is not None:
             # Handshake threads load remote agents while others post, and NIXL
             # only locks the agent given a sync mode. RW keeps posting concurrent.

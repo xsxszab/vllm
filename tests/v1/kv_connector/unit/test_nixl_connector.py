@@ -5651,14 +5651,15 @@ class _BackendRecordingNixlWrapper(FakeNixlWrapper):
 
 
 @pytest.mark.parametrize(
-    "extra_config, agent_backends, created_backends",
+    "extra_config, agent_backends, created_backends, prog_thread",
     [
         # No UCX params: the agent config creates the backends, as before.
-        ({}, ["UCX"], []),
+        ({}, ["UCX"], [], False),
         (
             {"ucx_backend_params": {"ucx_error_handling_mode": "none"}},
             [],
             [("UCX", {"num_threads": "4", "ucx_error_handling_mode": "none"})],
+            False,
         ),
         (
             {
@@ -5667,6 +5668,7 @@ class _BackendRecordingNixlWrapper(FakeNixlWrapper):
             },
             [],
             [("UCX", {"ucx_error_handling_mode": "none"}), ("LIBFABRIC", {})],
+            True,
         ),
         # UCX not selected: the params have nothing to apply to.
         (
@@ -5676,16 +5678,23 @@ class _BackendRecordingNixlWrapper(FakeNixlWrapper):
             },
             ["LIBFABRIC"],
             [],
+            True,
         ),
     ],
 )
-def test_ucx_backend_params(dist_init, extra_config, agent_backends, created_backends):
-    """kv_connector_extra_config.ucx_backend_params reaches UCX's create_backend."""
+def test_ucx_backend_params(
+    dist_init, extra_config, agent_backends, created_backends, prog_thread
+):
+    """kv_connector_extra_config.ucx_backend_params reaches UCX's create_backend,
+    and only a UCX-only agent runs without NIXL's progress thread."""
 
-    def agent_config(backends=None, num_threads=0, capture_telemetry=False):
+    def agent_config(
+        backends=None, num_threads=0, capture_telemetry=False, enable_prog_thread=True
+    ):
         return SimpleNamespace(
             backends=["UCX"] if backends is None else backends,
             num_threads=num_threads,
+            enable_prog_thread=enable_prog_thread,
         )
 
     vllm_config = create_vllm_config(kv_connector_extra_config=extra_config)
@@ -5707,6 +5716,7 @@ def test_ucx_backend_params(dist_init, extra_config, agent_backends, created_bac
     wrapper = connector.connector_worker.nixl_wrapper
     assert wrapper.config.backends == agent_backends
     assert wrapper.created_backends == created_backends
+    assert wrapper.config.enable_prog_thread is prog_thread
 
 
 @pytest.mark.parametrize("transfer_mode", ["pull", "push"])
@@ -5754,7 +5764,7 @@ def test_restored_agent_creates_the_startup_backends(dist_init):
     """The agent a checkpoint restore creates gets the backends and UCX
     params of the agent created at startup."""
 
-    def agent_config(backends=None, num_threads=0, capture_telemetry=False):
+    def agent_config(backends=None, **kwargs):
         return SimpleNamespace(backends=["UCX"] if backends is None else backends)
 
     vllm_config = create_vllm_config(
