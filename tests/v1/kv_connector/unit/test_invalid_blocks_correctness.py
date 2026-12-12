@@ -4,8 +4,7 @@
 """Tests for correctness in invalid block handling.
 
 These tests verify correct behavior in three scenarios:
-1. Sync recompute case: Blocks should not be freed for running requests
-   that need to recompute invalid blocks
+1. Sync recompute case: A running request restarts from its valid prefix
 2. Sync fail case: Invalid blocks must be evicted from cache when request fails
 3. Async recompute case: Invalid blocks should not be cached after transfer
 """
@@ -57,16 +56,11 @@ def recompute_scheduler():
     return create_scheduler(vllm_config)
 
 
-def test_sync_recompute_blocks_not_freed_for_running_requests(
-    recompute_scheduler: Scheduler,
-):
-    """Test sync recompute case - blocks must not be freed for running requests.
+def test_sync_recompute_preempts_running_request(recompute_scheduler: Scheduler):
+    """Test sync recompute case - the running request restarts.
 
-    When a running request has invalid blocks and retry_policy is 'recompute':
-    1. Request should remain in RUNNING state
-    2. num_computed_tokens should be truncated to invalid block boundary
-    3. Blocks should NOT be freed (request still needs them for recomputation)
-    4. Request should remain in scheduler.requests and scheduler.running
+    When a running request has invalid blocks and the policy is 'recompute', it
+    is preempted without output and resumes from its valid prefix.
     """
     num_prompt_blocks = 100
     num_external_computed_blocks = 99
@@ -93,88 +87,33 @@ def test_sync_recompute_blocks_not_freed_for_running_requests(
     recompute_scheduler.connector.take_events.return_value = ()
 
     scheduler_output = recompute_scheduler.schedule()
-
-    # request should be running with sync KV load
-    assert len(recompute_scheduler.running) == 1
-    assert len(scheduler_output.scheduled_new_reqs) == 1
     assert request.status == RequestStatus.RUNNING
 
-    # get the allocated block IDs before invalid blocks are reported
     req_block_ids = scheduler_output.scheduled_new_reqs[0].block_ids[0]
-    invalid_block_ids = {req_block_ids[invalid_block_idx]}
-
-    # store original num_computed_tokens for comparison
-    original_num_computed_tokens = request.num_computed_tokens
-
     model_runner_output = create_model_runner_output(
         [request],
-        invalid_block_ids=invalid_block_ids,
-        use_eos=False,  # not finished - should continue running
+        invalid_block_ids={req_block_ids[invalid_block_idx]},
+        use_eos=False,
     )
-
     outputs = recompute_scheduler.update_from_output(
         scheduler_output, model_runner_output
     )
 
-    # critical assertions for recompute case:
-
-    # 1. request should still be RUNNING (not finished, not aborted)
-    assert request.status == RequestStatus.RUNNING, (
-        f"Request should remain RUNNING for recompute, got {request.status}"
+    assert request.status == RequestStatus.PREEMPTED
+    assert request not in recompute_scheduler.running
+    assert request.request_id in recompute_scheduler.requests
+    assert not any(
+        out.request_id == request.request_id
+        for outs in outputs.values()
+        for out in outs.outputs
     )
 
-    # 2. num_computed_tokens should be truncated to first invalid block
-    expected_truncated_tokens = invalid_block_idx * recompute_scheduler.block_size
-    assert request.num_computed_tokens == expected_truncated_tokens, (
-        f"num_computed_tokens should be truncated to {expected_truncated_tokens}, "
-        f"got {request.num_computed_tokens}"
+    # The connector does not offer the load again.
+    req_num_new_matched_tokens[request.request_id] = 0
+    [resumed] = recompute_scheduler.schedule().scheduled_new_reqs
+    assert resumed.num_computed_tokens == (
+        invalid_block_idx * recompute_scheduler.block_size
     )
-    assert request.num_computed_tokens < original_num_computed_tokens, (
-        "num_computed_tokens should be reduced after invalid block detection"
-    )
-
-    # 3. no output should be generated (request is still running)
-    # the request should be skipped in the output loop
-    assert len(outputs) == 0 or request.request_id not in [
-        out.request_id for outs in outputs.values() for out in outs.outputs
-    ], "No output should be generated for recompute requests"
-
-    # 4. request should still be in running queue
-    assert request in recompute_scheduler.running, (
-        "Request should remain in running queue for recomputation"
-    )
-
-    # 5. request should still be in scheduler.requests (not deleted)
-    assert request.request_id in recompute_scheduler.requests, (
-        "Request should not be deleted from scheduler.requests"
-    )
-
-    # 6. blocks should NOT be freed - verify blocks are still allocated
-    try:
-        allocated_blocks = recompute_scheduler.kv_cache_manager.get_block_ids(
-            request.request_id
-        )
-        assert allocated_blocks is not None
-        assert len(allocated_blocks[0]) > 0, (
-            "Blocks should still be allocated for recomputation"
-        )
-    except KeyError:
-        pytest.fail(
-            "Blocks were freed incorrectly! Running requests need their blocks "
-            "to recompute invalid portions."
-        )
-
-    # 7. verify request can be rescheduled in next step
-    scheduler_output_2 = recompute_scheduler.schedule()
-
-    # request should appear in the new schedule to recompute invalid blocks
-    scheduled_req_ids = [req.req_id for req in scheduler_output_2.scheduled_new_reqs]
-    if scheduler_output_2.num_scheduled_tokens:
-        scheduled_req_ids.extend(scheduler_output_2.num_scheduled_tokens.keys())
-
-    assert (
-        request.request_id in scheduled_req_ids or len(recompute_scheduler.running) > 0
-    ), "Request should be reschedulable for recomputation"
 
 
 def test_sync_fail_invalid_blocks_evicted(fail_scheduler: Scheduler):

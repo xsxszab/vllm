@@ -251,13 +251,15 @@ def test_sync_load_failure(
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
-    assert len(scheduler.running) == 1
-    assert scheduler.running[0].request_id == request2.request_id
-    assert scheduler.running[0].num_computed_tokens == (
-        min(invalid_block_idxs) * scheduler.block_size
-    )
-    assert scheduler.connector.get_num_new_matched_tokens.call_count == 3
+    # request2 restarts; the others finish.
+    assert scheduler.running == []
+    assert request2.status == RequestStatus.PREEMPTED
     assert scheduler.connector.request_finished.call_count == 2
+
+    # It resumes from the valid prefix, which stays in the prefix cache.
+    req_num_new_matched_tokens[request2.request_id] = 0
+    [resumed] = scheduler.schedule().scheduled_new_reqs
+    assert resumed.num_computed_tokens == min(invalid_block_idxs) * scheduler.block_size
 
 
 @pytest.mark.parametrize(
@@ -328,19 +330,17 @@ def test_sync_load_failure_with_shared_blocks(
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
-    # req_id -> num_computed_tokens
-    # all the common prefix blocks will be computed by request1
-    expected_computed_tokens = {
-        request1.request_id: min(invalid_block_idxs) * scheduler.block_size,
-        request2.request_id: common_prefix_len,
-    }
-
-    assert len(scheduler.running) == 2
-    for request in scheduler.running:
-        assert (
-            request.num_computed_tokens == expected_computed_tokens[request.request_id]
-        )
-    assert scheduler.connector.get_num_new_matched_tokens.call_count == 2
+    # request2 read the failed shared blocks too: both restart, and no request
+    # can hit the failed blocks or the blocks computed from them.
+    assert scheduler.running == []
+    assert request1.status == request2.status == RequestStatus.PREEMPTED
+    block_pool = scheduler.kv_cache_manager.block_pool
+    first_invalid_idx = min(invalid_block_idxs)
+    for new_req in scheduler_output.scheduled_new_reqs:
+        block_ids = new_req.block_ids[0]
+        for idx, block_id in enumerate(block_ids):
+            cached = block_pool.blocks[block_id].block_hash is not None
+            assert cached == (idx < first_invalid_idx)
 
 
 @pytest.mark.parametrize(
@@ -436,16 +436,17 @@ def test_block_level_load_failure_fails_closed_with_multiple_groups():
 def test_sync_load_failure_drops_in_flight_steps():
     """With async scheduling, the step after a sync load is in flight when the
     load fails: it runs the loader's next token and a request that hits the
-    loaded blocks as its prefix. Its tokens are dropped, and both requests
-    recompute what they computed from the failed block."""
+    loaded blocks as its prefix. Both requests restart, and that step's tokens
+    are dropped."""
     vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
     vllm_config.scheduler_config.async_scheduling = True
     scheduler = create_scheduler(vllm_config)
     loader = create_request(num_tokens=64, common_prefix_len=48, max_tokens=2)
     reader = create_request(num_tokens=80, common_prefix_len=48, max_tokens=2)
     scheduler.connector = create_mock_connector()
+    matched_tokens = {loader.request_id: 48}
     scheduler.connector.get_num_new_matched_tokens.side_effect = (
-        _make_get_num_new_matched_tokens({loader.request_id: 48}, async_load=False)
+        _make_get_num_new_matched_tokens(matched_tokens, async_load=False)
     )
     scheduler.connector.request_finished.return_value = (False, None)
     scheduler.connector.take_events.return_value = ()
@@ -459,7 +460,8 @@ def test_sync_load_failure_drops_in_flight_steps():
     scheduler.update_from_output(
         first, create_model_runner_output([loader], invalid_block_ids={invalid_block})
     )
-    assert reader.num_computed_tokens == 48
+    assert loader.status == reader.status == RequestStatus.PREEMPTED
+    matched_tokens[loader.request_id] = 0
 
     for token_id in range(100, 110):
         reqs = [scheduler.requests[r] for r in output.num_scheduled_tokens]
