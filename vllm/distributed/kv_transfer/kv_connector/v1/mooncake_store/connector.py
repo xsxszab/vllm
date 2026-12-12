@@ -26,6 +26,7 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
     KVConnectorKVEvents,
 )
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -51,9 +52,10 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from .data import MooncakeStoreConnectorMetadata
+from .kv_store import MooncakeKVStore
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
-from .worker import MooncakeStoreWorker
+from .worker import LookupKeyClient, MooncakeStoreWorker
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -220,12 +222,19 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self._kv_cache_events: MooncakeStoreKVEvents | None = None
 
         self.connector_scheduler: MooncakeStoreScheduler | None = None
+        self.load_planner: StoreLoadPlanner | None = None
         self.connector_worker: MooncakeStoreWorker | None = None
 
         if role == KVConnectorRole.SCHEDULER:
+            client = LookupKeyClient(vllm_config)
             self.connector_scheduler = MooncakeStoreScheduler(
-                vllm_config, kv_cache_config
+                vllm_config, kv_cache_config, client
             )
+            # Instances that never load KV from the store skip lookups.
+            if extra_config.get("enable_lookup", True):
+                self.load_planner = StoreLoadPlanner(
+                    MooncakeKVStore(vllm_config, client), kv_cache_config, vllm_config
+                )
         else:
             self.connector_worker = MooncakeStoreWorker(vllm_config, kv_cache_config)
 
@@ -250,16 +259,17 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # ============================================================
 
     def on_new_request(self, request: Request) -> None:
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.start_lookup_prefetch(request)
+        if self.load_planner is not None:
+            self.load_planner.on_new_request(request)
 
     def get_num_new_matched_tokens(
         self,
         request: Request,
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.get_num_new_matched_tokens(
+        if self.load_planner is None:
+            return 0, False
+        return self.load_planner.get_num_new_matched_tokens(
             request, num_computed_tokens
         )
 
@@ -270,13 +280,17 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         num_external_tokens: int,
     ):
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.update_state_after_alloc(
-            request, blocks, num_external_tokens
-        )
+        if self.load_planner is not None:
+            self.load_planner.update_state_after_alloc(
+                request, blocks, num_external_tokens
+            )
+        self.connector_scheduler.update_state_after_alloc(request)
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+        if self.load_planner is not None:
+            self.load_planner.bind_gpu_block_pool(gpu_block_pool)
 
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None
@@ -287,7 +301,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.build_connector_meta(scheduler_output)
+        meta = self.connector_scheduler.build_connector_meta(scheduler_output)
+        if self.load_planner is not None:
+            self.load_planner.retire((), scheduler_output.preempted_req_ids or ())
+            meta.loads = self.load_planner.take_load_jobs()
+        return meta
 
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
         assert self.connector_worker is not None
@@ -305,8 +323,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.client.discard(request.request_id)
+        # Cancel its lookups now: one queued behind a slow lookup never runs.
+        if self.load_planner is not None:
+            self.load_planner.retire([request.request_id], [])
         # An in-flight store job holds its own reference on the blocks it reads,
         # so a finishing request never has to defer freeing them.
         assert self.connector_scheduler is not None
@@ -335,8 +354,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if self.role == KVConnectorRole.SCHEDULER:
             assert self.connector_scheduler is not None
-            # Clear local references to keys we're about to wipe.
-            self.connector_scheduler.load_specs.clear()
             self._kv_cache_events = None
             return self.connector_scheduler.reset_store()
         return None
@@ -344,6 +361,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
+        if self.load_planner is not None:
+            self.load_planner.update_connector_output(connector_output)
 
         kv_cache_events = connector_output.kv_cache_events
         if not kv_cache_events or not isinstance(
