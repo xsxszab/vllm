@@ -4230,7 +4230,8 @@ class Scheduler(SchedulerInterface):
         for request, idx in sync_failed:
             (block_ids,) = self.kv_cache_manager.get_block_ids(request.request_id)
             blocks_to_evict.update(block_ids[idx:])
-        self.kv_cache_manager.evict_blocks(blocks_to_evict)
+        if blocks_to_evict:
+            self.kv_cache_manager.evict_blocks(blocks_to_evict)
 
         total_failed_requests = len(async_failed) + len(sync_failed)
         async_failed_req_ids = {req.request_id for req, _ in async_failed}
