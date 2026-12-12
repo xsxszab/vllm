@@ -29,18 +29,16 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_layout import _rank_local_layout
-from tests.v1.kv_connector.unit.utils import create_model_runner_output, gdn_spec
+from tests.v1.kv_connector.unit.utils import (
+    HeldKeysStore,
+    create_model_runner_output,
+    gdn_spec,
+    make_store_load_planner,
+)
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
-from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVKey,
-    KVStoreConnector,
-    LookupResult,
-)
-from vllm.distributed.kv_transfer.kv_connector.store.loads import (
-    StoreLoadJob,
-    StoreLoadPlanner,
-)
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     transfer_engine_registry,
@@ -301,20 +299,19 @@ def _make_store_recving_thread(
     tp_rank: int = 0,
     disk_offload_buffer_budget_bytes: int | None = None,
     is_hma_required: bool = False,
-    group_participates: list[bool] | None = None,
+    store_group_ids: dict[int, int] | None = None,
 ) -> mooncake_store_worker.KVCacheStoreRecvingThread:
     token_database = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=16
     )
     thread = mooncake_store_worker.KVCacheStoreRecvingThread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
-        store_group_ids=[0],
+        store_group_ids={0: 0} if store_group_ids is None else store_group_ids,
         token_databases=[token_database],
         block_size=16,
         tp_rank=tp_rank,
         ready_event=threading.Event(),
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
-        group_participates=group_participates,
         is_hma_required=is_hma_required,
     )
     thread.request_queue = _TestRequestQueue()
@@ -333,7 +330,6 @@ def _make_load_req(
         [KVKey(0, i * 16, (i + 1) * 16, hashes[i]) for i in range(num_blocks)],
         list(range(num_blocks)),
         hashes[:num_blocks],
-        b"",
     )
 
 
@@ -794,7 +790,7 @@ def test_tp_shared_receiving_reads_each_local_store_shard():
     db, _ = _make_tp_shared_db()
     thread = mooncake_store_worker.KVCacheStoreRecvingThread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
-        store_group_ids=[0],
+        store_group_ids={0: 0},
         token_databases=[db],
         block_size=16,
         tp_rank=0,
@@ -1042,27 +1038,6 @@ def test_process_tokens_uses_mask_num_as_start_chunk():
 
     assert block_hashes.accessed == [11]
     assert results == [(64, 96, bytes([11]))]
-
-
-def test_process_tokens_applies_chunk_mask_before_hash_access():
-    db = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2)),
-        chunk_size=32,
-        hash_block_size=8,
-    )
-    block_hashes = _RecordingBlockHashes([bytes([i]) for i in range(16)])
-
-    results = list(
-        db.process_tokens(
-            token_len=128,
-            block_hashes=block_hashes,
-            mask_num=64,
-            chunk_mask=[False, True],
-        )
-    )
-
-    assert block_hashes.accessed == [15]
-    assert results == [(96, 128, bytes([15]))]
 
 
 def test_process_tokens_applies_stride_before_hash_access():
@@ -2175,7 +2150,7 @@ def test_wait_for_save_retires_preempted_attempt_before_queueing():
     w.kv_send_thread.add_request(stale)
     live = _make_store_req("req-a", [b"a0", b"a1"])
     live.store_job_id = 2
-    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), {"req-a"})
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata({"req-a"})
     meta.add_request(live)
 
     with patch.object(torch.cuda, "Event"):
@@ -2191,7 +2166,7 @@ def test_polls_keep_requests_whose_saves_are_not_queued_yet():
     w.kv_send_thread = _make_store_sending_thread(MagicMock())
     w.kv_recv_threads = []
     req = _make_store_req("req-a", [b"a0", b"a1"])
-    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set())
     meta.add_request(req)
     w.kv_send_thread.stored_requests["req-a"] = set()
     w.get_transfer_results({"req-a"}, meta)
@@ -2254,10 +2229,10 @@ def test_store_recving_thread_reports_all_attempted_blocks_on_exception():
 
 
 def test_store_recving_thread_finishes_a_load_without_local_keys():
-    """A load whose keys are all in groups this rank does not hold, e.g. on a
-    PP stage without the group's layers, still finishes."""
+    """A load whose keys are all in groups the store does not hold still
+    finishes."""
     store = MagicMock()
-    thread = _make_store_recving_thread(store, group_participates=[False])
+    thread = _make_store_recving_thread(store, store_group_ids={})
 
     thread._handle_request(_make_load_req("req-a", [b"a0"], token_len=16))
 
@@ -4758,7 +4733,9 @@ def _refresh_group_tp_replication_factors(
 def _rebuild_token_dbs(worker: mooncake_store_worker.MooncakeStoreWorker) -> None:
     """Rebuild the worker's rank-local token databases and lookup prefixes for
     its current KV cache groups, all of them stored."""
-    worker.store_group_ids = list(range(len(worker._kv_cache_groups)))
+    worker.store_group_ids = {
+        group_id: group_id for group_id in range(len(worker._kv_cache_groups))
+    }
     worker._group_tp_replication_factors = (
         worker._compute_group_tp_replication_factors()
     )
@@ -4794,7 +4771,6 @@ def _make_bare_worker(
     worker._is_hma_required = False
     worker.tp_rank = 0
     worker.enable_kv_events = False
-    worker.load_async = True
     worker.kv_send_thread = None
     worker.kv_recv_threads = []
     worker.num_recv_threads = 1
@@ -4908,18 +4884,16 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
     hash_block_size = prefix_match_unit or 16
     assert scheduler._hash_block_size == hash_block_size
 
-    class _HoldsEverything(KVStoreConnector):
-        def lookup(self, keys, request):
-            return [LookupResult.HIT] * len(keys)
-
-        def prepare_load(self, keys, request):
-            return b""
-
     hashes = [BlockHash(bytes([i]) * 16) for i in range(512 // hash_block_size)]
     request = Request(
         "r", list(range(512)), SamplingParams(max_tokens=1), None, block_hashes=hashes
     )
-    planner = StoreLoadPlanner(_HoldsEverything(), kv_cache_config, config)
+    store = HeldKeysStore(
+        (group_id, end)
+        for group_id in range(2)
+        for end in range(hash_block_size, 513, hash_block_size)
+    )
+    planner = make_store_load_planner(store, kv_cache_config, config)
     # The last hash unit is recomputed.
     assert planner.get_num_new_matched_tokens(request, 0) == (
         512 - hash_block_size,
@@ -5408,7 +5382,7 @@ def test_tp_shared_registration_follows_cache_group_layer_order():
 def test_start_load_kv_queues_async_load():
     w = _make_bare_worker()
     job = _make_load_req("load-req", [b"h0", b"h1"], token_len=32)
-    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set())
     meta.loads.append(job)
 
     w.start_load_kv(meta)
@@ -5422,7 +5396,7 @@ def test_putting_consumer_queues_decode_save():
     w.kv_send_thread = send_thread
     req = _make_store_req("decode-req", [b"h0", b"h1"])
     req.store_job_id = 1
-    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set())
     meta.add_request(req)
 
     with patch.object(torch.cuda, "Event") as event_cls:

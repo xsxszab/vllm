@@ -22,7 +22,6 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKey,
     LookupResult,
-    RequestInfo,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
@@ -355,7 +354,7 @@ def test_worker_methods_delegate_to_store_worker():
     vllm_config = _make_vllm_config()
     kv_cache_config = _make_kv_cache_config()
     kv_caches = {"layer0": MagicMock()}
-    metadata = MooncakeStoreConnectorMetadata(set(), set())
+    metadata = MooncakeStoreConnectorMetadata(set())
     finished_req_ids = {"req-1"}
 
     with (
@@ -392,7 +391,7 @@ def test_worker_methods_delegate_to_store_worker():
 def test_get_transfer_results_delegates_to_store_worker():
     vllm_config = _make_vllm_config()
     kv_cache_config = _make_kv_cache_config()
-    metadata = MooncakeStoreConnectorMetadata(set(), set())
+    metadata = MooncakeStoreConnectorMetadata(set())
     finished_req_ids = {"req-1"}
 
     with (
@@ -1156,10 +1155,6 @@ def test_lookup_key_client_discard_clears_state():
     gate.set()  # release the executor so the worker thread can drain
 
 
-def _store_request(req_id: str = "r1") -> RequestInfo:
-    return RequestInfo(req_id, 48, 48, None, _HASHES[:3])
-
-
 def test_store_answers_pending_until_the_lookup_arrives():
     """An async lookup answers PENDING until rank 0 replies, then per key."""
     vllm_config = create_vllm_config(
@@ -1171,39 +1166,30 @@ def test_store_answers_pending_until_the_lookup_arrives():
     store = MooncakeKVStore(vllm_config, client)
 
     client.lookup.return_value = None
-    assert store.lookup(_keys(), _store_request()) == [LookupResult.PENDING] * 3
+    assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.PENDING] * 3
     client.lookup.return_value = _FOUND
-    assert store.lookup(_keys(), _store_request()) == [
+    assert store.lookup("r1", _keys(), _HASHES[:3]) == [
         LookupResult.HIT,
         LookupResult.HIT,
         LookupResult.MISS,
     ]
     client.lookup.assert_called_with("r1", _keys(), _HASHES[:3], non_block=True)
     # The lookup leased what it found.
-    assert store.prepare_load(_keys(32), _store_request()) == b""
+    assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [True, True]
     client.lease.assert_not_called()
 
 
-def test_selective_lease_answers_evicted_keys_as_misses():
-    """With selective leases, a load leases its keys; keys evicted since the
-    probe become misses so core plans a shorter hit, and after repeated
-    evictions the request stops using the store."""
+def test_selective_lease_reports_which_planned_keys_it_kept():
+    """With selective leases, a load leases exactly its keys and reports the
+    ones evicted since the probe."""
     client = MagicMock(selective_lease=True)
     store = MooncakeKVStore(_make_vllm_config(), client)
-    client.lookup.return_value = [True, True, True]
 
     client.lease.return_value = None
-    assert store.prepare_load(_keys(), _store_request()) is None
+    assert store.prepare_load("r1", _keys(), _HASHES[:3]) is None
     client.lease.return_value = [True, True, False]
-    assert store.prepare_load(_keys(), _store_request()) is None
-    assert store.lookup(_keys(), _store_request())[2] is LookupResult.MISS
-    client.lease.return_value = [True, True]
-    assert store.prepare_load(_keys(32), _store_request()) == b""
-
-    client.lease.return_value = [False]
-    for _ in range(2):
-        assert store.prepare_load(_keys(16), _store_request()) is None
-    assert store.lookup(_keys(), _store_request()) == [LookupResult.MISS] * 3
+    assert store.prepare_load("r1", _keys(), _HASHES[:3]) == [True, True, False]
+    client.lease.assert_called_with("r1", _keys(), _HASHES[:3], non_block=False)
 
 
 def test_protocol_tags_are_distinct_and_non_empty():

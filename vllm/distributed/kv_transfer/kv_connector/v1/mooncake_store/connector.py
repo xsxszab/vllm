@@ -303,7 +303,9 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         meta = self.connector_scheduler.build_connector_meta(scheduler_output)
         if self.load_planner is not None:
-            self.load_planner.retire((), scheduler_output.preempted_req_ids or ())
+            self.load_planner.requests_preempted(
+                scheduler_output.preempted_req_ids or ()
+            )
             meta.loads = self.load_planner.take_load_jobs()
         return meta
 
@@ -325,7 +327,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[bool, dict[str, Any] | None]:
         # Cancel its lookups now: one queued behind a slow lookup never runs.
         if self.load_planner is not None:
-            self.load_planner.retire([request.request_id], [])
+            self.load_planner.request_finished(request.request_id)
         # An in-flight store job holds its own reference on the blocks it reads,
         # so a finishing request never has to defer freeing them.
         assert self.connector_scheduler is not None

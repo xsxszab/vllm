@@ -109,8 +109,9 @@ def find_prefix_cache_hit(
     bounded below by 0.
 
     `block_pool` is any view of cached blocks: the GPU block pool, or one that
-    also answers for blocks held outside it. `lookup_groups` put full attention
-    first. `dcp_world_sizes` holds each KV cache group's DCP sharding.
+    also answers for blocks held outside it. `lookup_groups` are ordered as
+    `prefix_lookup_groups` returns them. `dcp_world_sizes` holds each KV cache
+    group's DCP sharding.
 
     Returns:
         A tuple containing:
@@ -831,12 +832,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
         assert self.attention_groups, (
             "HybridKVCacheCoordinator requires at least one cacheable group."
-        )
-
-        # Put full attention first: its efficient left-to-right scan provides
-        # a tighter initial bound, reducing work for subsequent groups.
-        self.attention_groups.sort(
-            key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
         )
 
         # Dense reference group for per-group lookups (None when the model

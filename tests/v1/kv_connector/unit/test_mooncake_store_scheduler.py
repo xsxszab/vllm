@@ -87,7 +87,6 @@ def _make_bare_scheduler(
     scheduler.kv_cache_config = SimpleNamespace()
     scheduler._store_group_ids = (0,)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
-    scheduler._unfinished_request_ids = {"req-0"}
     scheduler._unfinished_requests = {}
     scheduler._request_trackers = {}
     scheduler._finished_partial_tail_metas = {}
@@ -348,7 +347,7 @@ def test_current_save_block_ids_use_store_group_projection():
     scheduler = _make_bare_scheduler()
     scheduler.kv_cache_config = _make_qsa_hybrid_cache_config()
     scheduler._store_group_ids = (0, 2)
-    meta = MooncakeStoreConnectorMetadata(set(), set())
+    meta = MooncakeStoreConnectorMetadata(set())
     req_meta = ReqMeta(
         req_id="req-0",
         token_len_chunk=800,
@@ -692,7 +691,6 @@ def test_from_request_tracker_no_load_saves_normally(token_len, save_partial_tai
         tracker,
         block_size=16,
         hash_block_size=16,
-        skip_save=False,
         block_hashes=[BlockHash(b"h0"), BlockHash(b"h1"), BlockHash(b"h2")],
         save_partial_tail=save_partial_tail,
         num_prompt_tokens=token_len,
@@ -1178,7 +1176,7 @@ def test_boundary_state_group_ids_are_remapped_to_store_projection():
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 2: 1}
     scheduler._boundary_state_group_ids = frozenset({1})
     _register_offload_request(scheduler, prefill_end_tokens=800, num_prompt_tokens=800)
-    meta = MooncakeStoreConnectorMetadata(set(), set())
+    meta = MooncakeStoreConnectorMetadata(set())
 
     scheduler._handle_boundary_state_offloads({"req-0": [(2, 7, 800)]}, meta)
 

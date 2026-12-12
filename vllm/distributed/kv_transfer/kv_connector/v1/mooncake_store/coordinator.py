@@ -107,23 +107,6 @@ class MooncakeStoreCoordinator:
         Mamba groups are all-False; checkpoint block IDs arrive through
         `SchedulerOutput.kv_connector_block_state.boundary_state_offloads`.
         """
-        return self._reachable_masks(
-            aligned_token_len,
-            start_token,
-            retention_interval=self.retention_interval,
-            num_prompt_tokens=num_prompt_tokens,
-            exclude_mamba=True,
-        )
-
-    def _reachable_masks(
-        self,
-        aligned_token_len: int,
-        start_token: int,
-        *,
-        retention_interval: int | None,
-        num_prompt_tokens: int | None,
-        exclude_mamba: bool = False,
-    ) -> tuple[list[bool] | None, ...]:
         mask_alignment = (
             self.hash_block_size
             if self.enable_partial_hash_hits
@@ -145,7 +128,7 @@ class MooncakeStoreCoordinator:
         for g_idx, g in enumerate(self.kv_cache_groups):
             end_block = aligned_token_len // g.block_size
             start_block = min(end_block, max(0, cdiv(start_token, g.block_size)))
-            if exclude_mamba and g_idx in self.mamba_group_ids:
+            if g_idx in self.mamba_group_ids:
                 masks.append([False] * (end_block - start_block))
                 continue
             mask = g.manager_cls.reachable_block_mask(
@@ -154,7 +137,7 @@ class MooncakeStoreCoordinator:
                 alignment_tokens=self.lcm_block_size,
                 block_size=g.block_size,
                 manager_config=g.manager_cls.external_hit_config(g.manager_config),
-                retention_interval=retention_interval,
+                retention_interval=self.retention_interval,
                 reachable_boundaries=reachable_boundaries,
                 # Worker initialization has already resolved DCP in this block size.
                 dcp_world_size=1,

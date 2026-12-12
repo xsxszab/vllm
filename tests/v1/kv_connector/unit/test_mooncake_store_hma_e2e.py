@@ -28,10 +28,11 @@ from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _ADDR1,
     _rank_local_db,
 )
-from vllm.distributed.kv_transfer.kv_connector.store.loads import (
-    StoreLoadJob,
-    StoreLoadPlanner,
+from tests.v1.kv_connector.unit.utils import (
+    make_store_load_planner,
+    plan_store_load,
 )
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -66,13 +67,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.sampling_params import SamplingParams
-from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_planning import (
     _project_kv_cache_groups_to_worker,
     get_kv_cache_config_from_groups,
 )
-from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -269,11 +268,8 @@ def _store_load(
     worker, vllm_config, kv_cache_config, block_hashes, num_tokens
 ) -> tuple[int, StoreLoadJob | None]:
     """The hit core plans for a `num_tokens`-token request over the store
-    behind `worker`, and the load job it sends the workers.
-
-    Load blocks are numbered from 1 in every group.
-    """
-    planner = StoreLoadPlanner(
+    behind `worker`, and the load job it sends the workers."""
+    planner = make_store_load_planner(
         MooncakeKVStore(vllm_config, _WorkerLookupClient(worker)),
         kv_cache_config,
         vllm_config,
@@ -285,29 +281,7 @@ def _store_load(
         None,
         block_hashes=list(block_hashes),
     )
-    # A store that finds keys evicted when the load leases them answers again.
-    for _ in range(3):
-        hit, _ = planner.get_num_new_matched_tokens(request, 0)
-        if hit is not None:
-            break
-    assert hit is not None
-    if not hit:
-        return 0, None
-    planner.update_state_after_alloc(
-        request,
-        KVCacheBlocks(
-            tuple(
-                [
-                    KVCacheBlock(block_id)
-                    for block_id in range(1, cdiv(hit, group.block_size) + 1)
-                ]
-                for group in kv_cache_config.kv_cache_groups
-            )
-        ),
-        hit,
-    )
-    (job,) = planner.take_load_jobs()
-    return hit, job
+    return plan_store_load(planner, request, kv_cache_config)
 
 
 def _read_keys(worker, job: StoreLoadJob) -> list[str]:
@@ -330,14 +304,6 @@ def _read_keys(worker, job: StoreLoadJob) -> list[str]:
     recv.request_queue.put(job)
     recv._handle_request(recv.request_queue.get())
     return read_keys
-
-
-def _store_hit(worker, vllm_config, kv_cache_config, block_hashes, num_tokens):
-    """Tokens of a `num_tokens`-token request that core loads from the store
-    behind `worker`."""
-    return _store_load(worker, vllm_config, kv_cache_config, block_hashes, num_tokens)[
-        0
-    ]
 
 
 def test_e2e_swa_plus_full_save_then_lookup_hits():
@@ -447,7 +413,7 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
     }
     # Exact-multiple prompt: the full hit is re-derived one block lower,
     # where both groups' stored blocks still cover the SWA window.
-    assert _store_hit(worker, vllm_config, cfg, hs, 64) == 48
+    assert _store_load(worker, vllm_config, cfg, hs, 64)[0] == 48
 
     # Evict SWA's first two blocks (outside its window of 32 tokens = 2 blocks).
     swa_keys_outside_window = [
@@ -460,12 +426,12 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
 
     # SWA window=32 -> only last 2 blocks must be present in SWA group.
     # Full has all 4, so the hit is still 64.
-    assert _store_hit(worker, vllm_config, cfg, hs, 65) == 64
+    assert _store_load(worker, vllm_config, cfg, hs, 65)[0] == 64
     # Exact-multiple prompt after eviction: the boundary one block lower
     # needs SWA block 1, which is gone — no usable stored boundary remains
     # (an arithmetic clamp would return 48 and livelock on load failure ->
     # recompute -> same lookup).
-    assert _store_hit(worker, vllm_config, cfg, hs, 64) == 0
+    assert _store_load(worker, vllm_config, cfg, hs, 64)[0] == 0
 
 
 def test_hybrid_mamba_values_hold_only_group_states():
@@ -908,7 +874,7 @@ def test_store_pp_size_lookup_hits_only_with_every_layer_range():
         )
         send_thread._handle_request(send_thread.request_queue.get())
         assert (
-            _store_hit(reader, reader_config, reader._kv_cache_config, hashes, 65)
+            _store_load(reader, reader_config, reader._kv_cache_config, hashes, 65)[0]
             == hit_length
         )
 
@@ -941,16 +907,9 @@ def test_chunked_token_database_hash_block_size_smaller_than_block_size():
     assert out[0][2].hex() == fine_hashes[3].hex()
     assert out[1][2].hex() == fine_hashes[6].hex()
 
-    # Loading a suffix can use a stored boundary beyond the reusable tail.
-    out = list(
-        db.process_tokens(
-            token_len=28,
-            block_hashes=fine_hashes,
-            mask_num=16,
-            tail_key_boundary=32,
-        )
-    )
-    assert out == [(16, 28, fine_hashes[7])]
+    # A suffix starting at a block reads only its chunks.
+    out = list(db.process_tokens(token_len=32, block_hashes=fine_hashes, mask_num=16))
+    assert out == [(16, 32, fine_hashes[7])]
 
 
 def _resolve_partial_tail(thread, req: ReqMeta) -> ReqMeta:
@@ -1296,7 +1255,7 @@ def test_store_hits_sub_block_partial_tail(num_lookahead):
 
     worker.store = store
 
-    assert _store_hit(worker, vllm_config, cfg, hs, prompt_len + 1) == 8
+    assert _store_load(worker, vllm_config, cfg, hs, prompt_len + 1)[0] == 8
 
 
 def test_worker_setup_tolerates_finer_scratch_group():
@@ -1402,7 +1361,7 @@ def test_worker_setup_tolerates_finer_scratch_group():
     worker.store = store
 
     # A 13-token prompt sharing the prefix must hit the first hash unit.
-    assert _store_hit(worker, vllm_config, cfg, hs[:1], 13) == 8
+    assert _store_load(worker, vllm_config, cfg, hs[:1], 13)[0] == 8
     # The scratch group's namespace never enters the store.
     assert not any("@group:2" in key for key in store._data)
 
@@ -1502,7 +1461,7 @@ def test_ring_scratch_group_is_never_stored_and_does_not_block_hits():
     send_thread._handle_request(send_thread.request_queue.get())
     worker.store = store
 
-    assert _store_hit(worker, vllm_config, cfg, hs, 65) == 64
+    assert _store_load(worker, vllm_config, cfg, hs, 65)[0] == 64
     assert not any("@group:1" in key for key in store._data)
 
 

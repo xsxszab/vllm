@@ -19,7 +19,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -62,7 +62,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
-    store_chunks,
+    store_group_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
@@ -1323,14 +1323,13 @@ class KVCacheStoreRecvingThread(KVTransferThread):
     def __init__(
         self,
         store_service: MooncakeStoreService,
-        store_group_ids: Sequence[int | None],
+        store_group_ids: Mapping[int, int],
         token_databases: list[ChunkedTokenDatabase],
         block_size: int,
         tp_rank: int,
         ready_event: threading.Event,
         disk_offload_buffer_budget_bytes: int | None = None,
         record_operation: Callable[..., None] | None = None,
-        group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
     ):
         super().__init__(
@@ -1342,11 +1341,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             name="KVCacheStoreRecvingThread",
             record_operation=record_operation,
             request_queue=store_service.load_queue,
-        )
-        self.group_participates = (
-            list(group_participates)
-            if group_participates is not None
-            else [True] * len(token_databases)
         )
         # _invalid_block_ids can be access by both the Worker and RecvingThread
         self._invalid_block_ids_lock = threading.Lock()
@@ -1363,7 +1357,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 disk_offload_buffer_budget_bytes
             )
         )
-        # KV cache group id -> index of its token database, None if not stored.
+        # KV cache group id -> index of its token database, if stored.
         self.store_group_ids = store_group_ids
         self.store_service = store_service
 
@@ -1414,13 +1408,13 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         block_tables: list[dict[int, int]] = [{} for _ in self.token_databases]
         keys_per_group: list[list[str]] = [[] for _ in self.token_databases]
         for key, block_id in zip(job.keys, job.block_ids, strict=True):
-            g_idx = self.store_group_ids[key.group_id]
-            if g_idx is None or not self.group_participates[g_idx]:
+            g_idx = self.store_group_ids.get(key.group_id)
+            if g_idx is None:
                 continue
             db = self.token_databases[g_idx]
             block_tables[g_idx][key.start // db.store_layout.block_size] = block_id
-            for start, end, block_hash in store_chunks(
-                key, db.chunk_size, db.hash_block_size, job.block_hashes
+            for start, end, block_hash in db.process_tokens(
+                key.end, job.block_hashes, key.start
             ):
                 for store_shard_id in db.store_layout.local_shard_ids:
                     keys_per_group[g_idx].append(
@@ -1687,7 +1681,6 @@ class MooncakeStoreWorker:
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
-        self.load_async = extra_config.get("load_async", True)
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
@@ -1815,14 +1808,8 @@ class MooncakeStoreWorker:
 
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
-        # KV cache group id -> index of its token database, None if not stored.
-        self.store_group_ids: list[int | None] = [None] * len(
-            kv_cache_config.kv_cache_groups
-        )
-        for store_group_id, group_id in enumerate(
-            kv_cache_config.prefix_cacheable_group_ids
-        ):
-            self.store_group_ids[group_id] = store_group_id
+        # KV cache group id -> index of its token database, if stored.
+        self.store_group_ids = store_group_index(kv_cache_config)
 
         # a capacity-only instance does not need below utils
         if self._capacity_only:
@@ -2412,9 +2399,6 @@ class MooncakeStoreWorker:
                 ready_event_recving,
                 disk_offload_buffer_budget_bytes=self.disk_offload_buffer_budget_bytes,
                 record_operation=self._record_kv_connector_operation,
-                group_participates=[
-                    group.prefix_cacheable for group in self._kv_cache_groups
-                ],
                 is_hma_required=self._is_hma_required,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
@@ -2497,9 +2481,8 @@ class MooncakeStoreWorker:
         # on a `finished_sending` signal to get its blocks back.
         done_sending: set[str] = set()
         done_recving: set[str] = set()
-        if self.load_async:
-            for recv_thread in self.kv_recv_threads:
-                done_recving |= recv_thread.get_and_clear_finished_requests()
+        for recv_thread in self.kv_recv_threads:
+            done_recving |= recv_thread.get_and_clear_finished_requests()
 
         if done_recving:
             logger.debug(
@@ -2526,9 +2509,8 @@ class MooncakeStoreWorker:
             return KVConnectorTransferResults(done_sending, done_recving)
 
         failed_recving: set[str] = set()
-        if self.load_async:
-            for recv_thread in self.kv_recv_threads:
-                failed_recving |= recv_thread.get_and_clear_failed_requests()
+        for recv_thread in self.kv_recv_threads:
+            failed_recving |= recv_thread.get_and_clear_failed_requests()
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
@@ -2612,30 +2594,31 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return [False] * len(keys)
-        # Store object -> its index; keys that share a chunk share its object.
+        # Store object -> its index; keys that share a chunk share its objects.
         objects: dict[str, int] = {}
+        # (token database, chunk end) -> the indices of the chunk's objects.
+        chunks: dict[tuple[int, int], list[int]] = {}
         key_objects: list[list[int] | None] = []
         for group_id, start, end in keys:
-            g_idx = (
-                self.store_group_ids[group_id]
-                if 0 <= group_id < len(self.store_group_ids)
-                else None
-            )
+            g_idx = self.store_group_ids.get(group_id)
             if g_idx is None:
                 key_objects.append(None)
                 continue
-            db = self.token_dbs[g_idx]
-            key = KVKey(
-                group_id, start, end, block_hashes[end // db.hash_block_size - 1]
-            )
             indices: list[int] = []
-            for _, _, chunk_hash in store_chunks(
-                key, db.chunk_size, db.hash_block_size, block_hashes
+            for _, chunk_end, chunk_hash in self.token_dbs[g_idx].process_tokens(
+                end, block_hashes, start
             ):
-                hash_hex = chunk_hash.hex()
-                for key_prefix in self._lookup_key_prefixes[g_idx]:
-                    name = PoolKey.build_key_string(key_prefix, hash_hex)
-                    indices.append(objects.setdefault(name, len(objects)))
+                chunk = chunks.get((g_idx, chunk_end))
+                if chunk is None:
+                    hash_hex = chunk_hash.hex()
+                    chunk = chunks[g_idx, chunk_end] = [
+                        objects.setdefault(
+                            PoolKey.build_key_string(key_prefix, hash_hex),
+                            len(objects),
+                        )
+                        for key_prefix in self._lookup_key_prefixes[g_idx]
+                    ]
+                indices.extend(chunk)
             key_objects.append(indices)
         if not objects:
             return [False] * len(keys)

@@ -11,7 +11,6 @@ import enum
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from vllm.v1.core.kv_cache_utils import BlockHash
 
@@ -41,43 +40,21 @@ class LookupResult(enum.Enum):
     """Not known yet."""
 
 
-@dataclass(frozen=True, slots=True)
-class RequestInfo:
-    request_id: str
-    num_tokens: int
-    num_prompt_tokens: int
-    kv_transfer_params: dict[str, Any] | None
-    block_hashes: Sequence[BlockHash]
-    """The request's chained hashes, one per `hash_block_size` tokens: a store
-    that keeps a key's KV in several objects names them by these."""
-
-
-@dataclass(frozen=True, slots=True)
-class RequestPreempted:
-    """The request lost its blocks and will be looked up again."""
-
-    request_id: str
-
-
-@dataclass(frozen=True, slots=True)
-class RequestFinished:
-    """No more lookups or loads for the request."""
-
-    request_id: str
-
-
-KVStoreEvent = RequestPreempted | RequestFinished
-
-
 class KVStoreConnector(ABC):
     """Scheduler side of a KV store.
 
     Core calls these methods on the engine thread; they must return promptly.
+    `block_hashes` are the request's chained hashes, one per `hash_block_size`
+    tokens: a store that keeps a key's KV in several objects names them by
+    these.
     """
 
     @abstractmethod
     def lookup(
-        self, keys: Sequence[KVKey], request: RequestInfo
+        self,
+        request_id: str,
+        keys: Sequence[KVKey],
+        block_hashes: Sequence[BlockHash],
     ) -> Sequence[LookupResult]:
         """Whether the store holds each of `keys`.
 
@@ -85,18 +62,28 @@ class KVStoreConnector(ABC):
         asks again with the same keys.
         """
 
-    def prefetch(self, keys: Sequence[KVKey], request: RequestInfo) -> None:  # noqa: B027
+    def prefetch(  # noqa: B027
+        self,
+        request_id: str,
+        keys: Sequence[KVKey],
+        block_hashes: Sequence[BlockHash],
+    ) -> None:
         """Start finding `keys` for a request that has just arrived, so the
         answer can be ready when the request is first scheduled."""
 
     @abstractmethod
-    def prepare_load(self, keys: Sequence[KVKey], request: RequestInfo) -> bytes | None:
+    def prepare_load(
+        self,
+        request_id: str,
+        keys: Sequence[KVKey],
+        block_hashes: Sequence[BlockHash],
+    ) -> Sequence[bool] | None:
         """Keep `keys` from being evicted until their load completes.
 
-        Returns metadata for the load, or None while not ready: the store is
-        still securing the keys, or some turned out to be gone. A store then
-        answers MISS for those in `lookup`, and core plans the hit again.
+        Returns whether each key is kept, or None while the store is still
+        securing them. A key not kept is gone, and core plans without it.
         """
 
-    def on_events(self, events: Sequence[KVStoreEvent]) -> None:  # noqa: B027
-        """Request lifecycle signals."""
+    def release(self, request_id: str) -> None:  # noqa: B027
+        """Drop what the store keeps for the request's lookups: its load is
+        planned, or it finished or was preempted."""

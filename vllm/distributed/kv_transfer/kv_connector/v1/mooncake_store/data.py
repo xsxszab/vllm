@@ -11,7 +11,6 @@ from typing import NamedTuple
 
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
@@ -24,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 logger = init_logger(__name__)
 
@@ -74,11 +74,9 @@ class ChunkedTokenDatabase:
     def process_tokens(
         self,
         token_len: int,
-        block_hashes: list[BlockHash],
+        block_hashes: Sequence[BlockHash],
         mask_num: int = 0,
         *,
-        chunk_mask: list[bool] | None = None,
-        tail_key_boundary: int | None = None,
         put_step: int = 1,
         put_step_rank: int = 0,
     ) -> Iterable[tuple[int, int, BlockHash]]:
@@ -95,9 +93,6 @@ class ChunkedTokenDatabase:
             block_hashes: Block hashes computed at `hash_block_size` granularity.
                 A chunk spanning multiple hashes is keyed by its last hash.
             mask_num: Number of tokens to skip from the beginning.
-            chunk_mask: Optional mask over chunks after `mask_num`.
-            tail_key_boundary: Token boundary whose prefix hash keys the final
-                chunk (the stored tail key). Defaults to the chunk's own end.
             put_step: Stride for distributing chunks across ranks.
             put_step_rank: `chunk_id % put_step` value this rank stores.
 
@@ -109,36 +104,23 @@ class ChunkedTokenDatabase:
         assert token_len // self.hash_block_size <= len(block_hashes)
         start_chunk = max(0, cdiv(mask_num, self.chunk_size))
         max_chunks = cdiv(token_len, self.chunk_size)
-        if chunk_mask is not None:
-            max_chunks = min(max_chunks, start_chunk + len(chunk_mask))
         for chunk_id in range(start_chunk, max_chunks):
-            if chunk_mask is not None and not chunk_mask[chunk_id - start_chunk]:
-                continue
             if chunk_id % put_step != put_step_rank:
                 continue
             start_idx = chunk_id * self.chunk_size
             end_idx = min(start_idx + self.chunk_size, token_len)
-            key_end = (
-                tail_key_boundary
-                if end_idx == token_len and tail_key_boundary is not None
-                else end_idx
-            )
-            h = block_hashes[key_end // self.hash_block_size - 1]
-            yield start_idx, end_idx, h
+            yield start_idx, end_idx, block_hashes[end_idx // self.hash_block_size - 1]
 
 
-def store_chunks(
-    key: KVKey,
-    chunk_size: int,
-    hash_block_size: int,
-    block_hashes: Sequence[BlockHash],
-) -> Iterable[tuple[int, int, BlockHash]]:
-    """The Store chunks holding `key`'s KV: `(start, end, hash)` for each
-    `chunk_size` piece of `[key.start, key.end)`, keyed by the request's hash
-    at the piece's end."""
-    for start in range(key.start, key.end, chunk_size):
-        end = min(start + chunk_size, key.end)
-        yield start, end, block_hashes[end // hash_block_size - 1]
+def store_group_index(kv_cache_config: KVCacheConfig) -> dict[int, int]:
+    """KV cache group id -> index of its store group, for the groups the store
+    holds."""
+    return {
+        group_id: store_group_id
+        for store_group_id, group_id in enumerate(
+            kv_cache_config.prefix_cacheable_group_ids
+        )
+    }
 
 
 @dataclass(slots=True)
@@ -226,7 +208,6 @@ class ReqMeta:
         tracker: RequestTracker,
         block_size: int,
         hash_block_size: int,
-        skip_save: bool = False,
         block_hashes: list[BlockHash] | None = None,
         save_partial_tail: bool = False,
         num_prompt_tokens: int | None = None,
@@ -256,7 +237,7 @@ class ReqMeta:
             and 0 < num_prompt_tokens <= input_token_len
             and tracker.max_offload_tokens != 0
         )
-        if skip_save or (num_tokens_to_save < chunk_boundary and not publish_tail):
+        if num_tokens_to_save < chunk_boundary and not publish_tail:
             return None
         tracker.num_saved_tokens = num_tokens_to_save
         tracker.partial_tail_sent |= publish_tail
@@ -304,14 +285,9 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
 class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
     """Metadata passed from scheduler to worker."""
 
-    def __init__(
-        self,
-        unfinished_request_ids: set[str],
-        preempted_req_ids: set[str],
-    ):
+    def __init__(self, preempted_req_ids: set[str]):
         self.requests: list[ReqMeta] = []
         self.loads: list[StoreLoadJob] = []
-        self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
 
     def add_request(self, req_meta: ReqMeta) -> None:

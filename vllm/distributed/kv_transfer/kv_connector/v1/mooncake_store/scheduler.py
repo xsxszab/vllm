@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
+    store_group_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -133,11 +134,8 @@ class MooncakeStoreScheduler:
         self.kv_cache_config = kv_cache_config
         self._store_group_ids = kv_cache_config.prefix_cacheable_group_ids
         # Map scheduler group IDs to store group indices. Groups outside the
-        # store projection, such as the QSA ring, map to None and are skipped.
-        self._store_group_id_by_kv_cache_group_id = {
-            group_id: store_group_id
-            for store_group_id, group_id in enumerate(self._store_group_ids)
-        }
+        # store projection, such as the QSA ring, are absent and skipped.
+        self._store_group_id_by_kv_cache_group_id = store_group_index(kv_cache_config)
         store_groups = kv_cache_config.prefix_cacheable_groups
 
         # Align with the engine's own scheduler_block_size and hash_block_size.
@@ -185,7 +183,6 @@ class MooncakeStoreScheduler:
         # Save progress starts when a request is scheduled for compute.
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, Request] = {}
-        self._unfinished_request_ids: set[str] = set()
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
 
@@ -195,7 +192,6 @@ class MooncakeStoreScheduler:
     def update_state_after_alloc(self, request: Request) -> None:
         """Track a request whose blocks were allocated, for its saves."""
         self._unfinished_requests[request.request_id] = request
-        self._unfinished_request_ids.add(request.request_id)
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -207,7 +203,6 @@ class MooncakeStoreScheduler:
         for finished_req_id in scheduler_output.finished_req_ids:
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
-            self._unfinished_request_ids.discard(finished_req_id)
 
         preempted_ids = scheduler_output.preempted_req_ids or set()
         for req_id in preempted_ids:
@@ -217,10 +212,7 @@ class MooncakeStoreScheduler:
             self._request_trackers.pop(req_id, None)
             self._unfinished_requests.pop(req_id, None)
 
-        meta = MooncakeStoreConnectorMetadata(
-            self._unfinished_request_ids,
-            preempted_ids,
-        )
+        meta = MooncakeStoreConnectorMetadata(preempted_ids)
 
         # Handle new requests
         for request in scheduler_output.scheduled_new_reqs:
@@ -254,14 +246,15 @@ class MooncakeStoreScheduler:
                 ),
             )
             self._request_trackers[request.req_id] = request_tracker
+            if is_consumer:
+                # A consumer may write decode KV without becoming a prefill
+                # producer.
+                continue
 
             req_meta = ReqMeta.from_request_tracker(
                 request_tracker,
                 self._block_size,
                 self._hash_block_size,
-                # A consumer may write decode KV without becoming a prefill
-                # producer.
-                skip_save=is_consumer,
                 block_hashes=request_real.block_hashes,
                 num_prompt_tokens=request_real.num_prompt_tokens,
                 save_partial_tail=self.enable_partial_hash_hits,

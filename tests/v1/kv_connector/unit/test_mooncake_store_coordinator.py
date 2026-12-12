@@ -6,18 +6,10 @@ from math import lcm
 import pytest
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVKey,
-    KVStoreConnector,
-    LookupResult,
-    RequestInfo,
-)
-from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
+from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
     MooncakeStoreCoordinator,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
@@ -31,7 +23,12 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
-from .utils import create_request, create_vllm_config
+from .utils import (
+    HeldKeysStore,
+    create_request,
+    make_store_load_planner,
+    plan_store_load,
+)
 
 
 def _group(layer_names, layer: KVCacheLayerConfig, **kwargs) -> KVCacheGroup:
@@ -70,24 +67,6 @@ def _make_coord(
 # ----- Helpers -----
 
 
-class _SavedBlocks(KVStoreConnector):
-    """A store holding saved blocks, as (group id, end token)."""
-
-    def __init__(self, saved: set[tuple[int, int]]):
-        self.saved = saved
-
-    def lookup(self, keys, request: RequestInfo):
-        return [
-            LookupResult.HIT
-            if (key.group_id, key.end) in self.saved
-            else LookupResult.MISS
-            for key in keys
-        ]
-
-    def prepare_load(self, keys, request: RequestInfo) -> bytes:
-        return b""
-
-
 def _planned_load(
     groups, hash_block_size, store_masks, token_len
 ) -> tuple[int, list[KVKey]]:
@@ -99,23 +78,14 @@ def _planned_load(
         for block_idx in range(token_len // group.block_size)
         if mask is None or mask[block_idx]
     }
-    planner = StoreLoadPlanner(
-        _SavedBlocks(saved),
-        KVCacheConfig(num_blocks=100, kv_cache_tensors=[], kv_cache_groups=groups),
-        create_vllm_config(kv_connector="MooncakeStoreConnector", kv_role="kv_both"),
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100, kv_cache_tensors=[], kv_cache_groups=groups
     )
+    planner = make_store_load_planner(HeldKeysStore(saved), kv_cache_config)
     # One token more than the prefix: a hit never covers the last token.
     request = create_request(num_tokens=token_len + 1, block_size=hash_block_size)
-    hit, _ = planner.get_num_new_matched_tokens(request, 0)
-    assert hit
-    blocks = KVCacheBlocks(
-        tuple(
-            [KVCacheBlock(block_id) for block_id in range(1, hit // g.block_size + 1)]
-            for g in groups
-        )
-    )
-    planner.update_state_after_alloc(request, blocks, hit)
-    (job,) = planner.take_load_jobs()
+    hit, job = plan_store_load(planner, request, kv_cache_config)
+    assert job is not None
     return hit, job.keys
 
 
