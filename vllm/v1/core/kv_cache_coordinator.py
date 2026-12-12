@@ -280,9 +280,6 @@ class KVCacheCoordinator(ABC):
         self.dcp_world_sizes = tuple(
             manager.dcp_world_size for manager in self.single_type_managers
         )
-        self.block_pools = tuple(
-            manager.block_pool for manager in self.single_type_managers
-        )
 
     def get_num_blocks_to_allocate(
         self,
@@ -865,7 +862,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         return find_prefix_cache_hit(
             self.attention_groups,
-            self.block_pools,
+            # Read per search: HiSparse binds its host pool after construction.
+            [manager.block_pool for manager in self.single_type_managers],
             block_hashes,
             max_cache_hit_length,
             alignment_tokens=self._cache_hit_alignment_tokens,

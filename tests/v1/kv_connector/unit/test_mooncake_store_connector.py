@@ -895,10 +895,6 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         connector = mooncake_store_connector.MooncakeStoreConnector(
             vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
-    assert connector.load_planner is not None
-    connector.load_planner.bind_block_pools(
-        [BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)]
-    )
     init_none_hash(sha256)
     # 48 tokens: the hit may end at 32, so two keys are looked up.
     request = Request(

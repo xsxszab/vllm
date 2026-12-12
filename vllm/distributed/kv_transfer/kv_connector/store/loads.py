@@ -7,7 +7,7 @@ the GPU prefix cache and the store together; the store only answers which keys
 it holds (`KVStoreConnector`).
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -18,7 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
 )
 from vllm.utils.math_utils import round_down
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool, CachedBlockLookup
+from vllm.v1.core.block_pool import CachedBlockLookup
 from vllm.v1.core.kv_cache_coordinator import find_prefix_cache_hit
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -71,18 +71,19 @@ class _Lookup:
 
 
 _NULL_BLOCK = KVCacheBlock(block_id=NULL_BLOCK_ID, is_null=True)
-# Id of the blocks that stand for store keys in hit searches over `_StoreView`;
-# never a GPU block.
-_STORE_BLOCK_ID = -1
+# The blocks that stand for the local hit and for store keys in hit searches
+# over `_StoreView`; never GPU blocks.
+_LOCAL_BLOCK = KVCacheBlock(block_id=-1)
+_STORE_BLOCK_ID = -2
 
 
 class _StoreView(CachedBlockLookup):
-    """The cached blocks a request can use: the GPU prefix cache's for blocks
-    ending at or before `num_local_tokens`, the store's after it."""
+    """The blocks a hit past the scheduler's local hit can use: every block
+    ending within the local hit, which the scheduler found cached, and the
+    store's keys after it."""
 
     def __init__(
         self,
-        gpu_pool: BlockPool,
         hash_block_size: int,
         ends: dict[BlockHash, int],
         num_local_tokens: int,
@@ -90,7 +91,6 @@ class _StoreView(CachedBlockLookup):
     ):
         self.hash_block_size = hash_block_size
         self.null_block = _NULL_BLOCK
-        self._gpu_pool = gpu_pool
         self._ends = ends
         self._num_local_tokens = num_local_tokens
         self._available = available
@@ -103,8 +103,10 @@ class _StoreView(CachedBlockLookup):
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:
         end = self._ends.get(block_hash)
-        if end is None or end <= self._num_local_tokens:
-            return self._gpu_pool.get_cached_block(block_hash, kv_cache_group_ids)
+        if end is None:
+            return None
+        if end <= self._num_local_tokens:
+            return [_LOCAL_BLOCK] * len(kv_cache_group_ids)
         if not all((g, block_hash) in self._available for g in kv_cache_group_ids):
             return None
         block = self._blocks.get(end)
@@ -114,10 +116,7 @@ class _StoreView(CachedBlockLookup):
         return [block] * len(kv_cache_group_ids)
 
     def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
-        return (
-            block.block_id != _STORE_BLOCK_ID
-            and self._gpu_pool.is_block_unmaterialized(block)
-        )
+        return False
 
 
 class StoreLoadPlanner:
@@ -162,18 +161,12 @@ class StoreLoadPlanner:
         self._alignment = (
             kv_cache_config.cache_hit_alignment_tokens or self._scheduler_block_size
         )
-        # Each KV cache group's block pool.
-        self._block_pools: Sequence[BlockPool] = ()
         self._lookups: dict[str, _Lookup] = {}
         self._jobs: list[StoreLoadJob] = []
         self._loading: set[str] = set()
         # Requests whose load failed recompute locally from then on: a store
         # may keep reporting the key while its read keeps failing.
         self._load_failed: set[str] = set()
-
-    def bind_block_pools(self, block_pools: Sequence[BlockPool]) -> None:
-        """Bind each KV cache group's block pool (`KVCacheCoordinator.block_pools`)."""
-        self._block_pools = block_pools
 
     def on_new_request(self, request: "Request") -> None:
         lookup = self._lookup(request)
@@ -379,23 +372,15 @@ class StoreLoadPlanner:
         num_local_tokens: int,
         available: dict[tuple[int, BlockHash], KVKey],
     ) -> tuple[int, list[KVKey]]:
-        """The longest hit over the GPU prefix cache up to `num_local_tokens`
-        and the store after it, and the store keys it loads."""
-        assert self._block_pools, "bind_block_pools() was not called"
+        """The longest hit over the local hit of `num_local_tokens` and the
+        store after it, and the store keys it loads."""
         block_hashes = request.block_hashes
-        views: dict[int, _StoreView] = {}
-        for pool in self._block_pools:
-            if id(pool) not in views:
-                views[id(pool)] = _StoreView(
-                    pool,
-                    self._hash_block_size,
-                    lookup.ends,
-                    num_local_tokens,
-                    available,
-                )
+        view = _StoreView(
+            self._hash_block_size, lookup.ends, num_local_tokens, available
+        )
         hit_blocks, num_hit_tokens, _ = find_prefix_cache_hit(
             self._lookup_groups,
-            [views[id(pool)] for pool in self._block_pools],
+            [view] * len(self._dcp_world_sizes),
             block_hashes,
             request.get_max_cache_hit_length(),
             alignment_tokens=self._alignment,

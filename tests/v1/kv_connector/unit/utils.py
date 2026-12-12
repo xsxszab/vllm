@@ -61,7 +61,6 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
@@ -748,15 +747,12 @@ def make_store_load_planner(
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig | None = None,
 ) -> StoreLoadPlanner:
-    """A load planner over `store` whose GPU prefix cache is empty."""
+    """A load planner over `store`."""
     if vllm_config is None:
         vllm_config = create_vllm_config(
             kv_connector="MooncakeStoreConnector", kv_role="kv_both"
         )
-    planner = StoreLoadPlanner(store, kv_cache_config, vllm_config)
-    pool = BlockPool(num_gpu_blocks=1, enable_caching=True, hash_block_size=1)
-    planner.bind_block_pools([pool] * len(kv_cache_config.kv_cache_groups))
-    return planner
+    return StoreLoadPlanner(store, kv_cache_config, vllm_config)
 
 
 def plan_store_load(
