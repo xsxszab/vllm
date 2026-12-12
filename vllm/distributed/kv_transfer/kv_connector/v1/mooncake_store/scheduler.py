@@ -119,7 +119,6 @@ class MooncakeStoreScheduler:
         self,
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
-        client: LookupKeyClient,
     ):
         assert vllm_config.kv_transfer_config is not None
         self.kv_role = vllm_config.kv_transfer_config.kv_role
@@ -130,7 +129,7 @@ class MooncakeStoreScheduler:
         self.enable_kv_events = bool(
             kv_event_config and kv_event_config.enable_kv_cache_events
         )
-        self.client = client
+        self.client = LookupKeyClient(vllm_config)
         self.kv_cache_config = kv_cache_config
         self._store_group_ids = kv_cache_config.prefix_cacheable_group_ids
         # Map scheduler group IDs to store group indices. Groups outside the

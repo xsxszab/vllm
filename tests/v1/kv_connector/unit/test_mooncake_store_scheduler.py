@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -335,9 +335,11 @@ def test_scheduler_projects_nonprefix_groups_and_mamba_ids():
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
     )
 
-    scheduler = MooncakeStoreScheduler(
-        vllm_config, _make_qsa_hybrid_cache_config(), MagicMock()
-    )
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient"
+    ):
+        scheduler = MooncakeStoreScheduler(vllm_config, _make_qsa_hybrid_cache_config())
 
     assert scheduler._store_group_ids == (0, 2)
     assert scheduler._boundary_state_group_ids == frozenset({1})
@@ -1519,7 +1521,11 @@ def store_scheduler() -> MooncakeStoreScheduler:
     )
     cache = _make_mamba_hybrid_kv_cache_config()
     cache.cache_hit_alignment_tokens = 4
-    scheduler = MooncakeStoreScheduler(config, cache, MagicMock())
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient"
+    ):
+        scheduler = MooncakeStoreScheduler(config, cache)
     scheduler.bind_gpu_block_pool(
         BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
     )
@@ -1699,7 +1705,11 @@ def _scheduled_save_case() -> tuple[
             )
         ],
     )
-    scheduler = MooncakeStoreScheduler(config, kv_config, MagicMock())
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient"
+    ):
+        scheduler = MooncakeStoreScheduler(config, kv_config)
     pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=16)
     scheduler.bind_gpu_block_pool(pool)
     tokens = list(range(32))

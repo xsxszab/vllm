@@ -4879,7 +4879,11 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
         # The hit alignment the engine core resolves for this config.
         cache_hit_alignment_tokens=prefix_match_unit or 16,
     )
-    scheduler = MooncakeStoreScheduler(config, kv_cache_config, MagicMock())
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient"
+    ):
+        scheduler = MooncakeStoreScheduler(config, kv_cache_config)
     assert scheduler.enable_partial_hash_hits
     hash_block_size = prefix_match_unit or 16
     assert scheduler._hash_block_size == hash_block_size
@@ -4939,16 +4943,19 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
     )
-    scheduler = MooncakeStoreScheduler(
-        config,
-        KVCacheConfig(
-            num_blocks=128,
-            kv_cache_tensors=[],
-            kv_cache_groups=groups,
-            cache_hit_alignment_tokens=alignment,
-        ),
-        MagicMock(),
-    )
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient"
+    ):
+        scheduler = MooncakeStoreScheduler(
+            config,
+            KVCacheConfig(
+                num_blocks=128,
+                kv_cache_tensors=[],
+                kv_cache_groups=groups,
+                cache_hit_alignment_tokens=alignment,
+            ),
+        )
 
     assert scheduler.enable_partial_hash_hits is expected
     assert scheduler._store_coord is not None

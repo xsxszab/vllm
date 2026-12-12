@@ -245,11 +245,11 @@ def test_scheduler_requires_prefix_caching_for_mamba_kv_transfer(
     with (
         patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
-            "connector.LookupKeyClient"
+            "scheduler.LookupKeyClient"
         ),
         pytest.raises(AssertionError, match="requires prefix caching for Mamba"),
     ):
-        scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config, MagicMock())
+        scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
 
 
 @_MAMBA_NO_PREFIX_CACHING_LAYOUTS
@@ -266,7 +266,7 @@ def test_capacity_only_scheduler_allows_mamba_without_prefix_caching(
 
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
-        "connector.LookupKeyClient"
+        "scheduler.LookupKeyClient"
     ) as mock_client:
         connector = KVConnectorFactory.create_connector(
             vllm_config,
@@ -749,13 +749,18 @@ def test_scheduler_reset_store_returns_client_reset_result():
     vllm_config = _make_vllm_config()
     kv_cache_config = _make_kv_cache_config()
 
-    client = MagicMock()
-    with set_current_vllm_config(vllm_config):
-        sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config, client)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+            "scheduler.LookupKeyClient"
+        ) as mock_client_cls,
+    ):
+        sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
 
-    client.reset.return_value = True
+    mock_client_cls.return_value.reset.return_value = True
     assert sched.reset_store() is True
-    client.reset.assert_called_once_with()
+    mock_client_cls.return_value.reset.assert_called_once_with()
 
 
 def test_scheduler_reset_store_handles_rpc_exception():
@@ -763,11 +768,16 @@ def test_scheduler_reset_store_handles_rpc_exception():
     vllm_config = _make_vllm_config()
     kv_cache_config = _make_kv_cache_config()
 
-    client = MagicMock()
-    with set_current_vllm_config(vllm_config):
-        sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config, client)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+            "scheduler.LookupKeyClient"
+        ) as mock_client_cls,
+    ):
+        sched = scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
 
-    client.reset.side_effect = RuntimeError("rpc timed out")
+    mock_client_cls.return_value.reset.side_effect = RuntimeError("rpc timed out")
     assert sched.reset_store() is False
 
 

@@ -55,7 +55,7 @@ from .data import MooncakeStoreConnectorMetadata
 from .kv_store import MooncakeKVStore
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
-from .worker import LookupKeyClient, MooncakeStoreWorker
+from .worker import MooncakeStoreWorker
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -226,14 +226,15 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: MooncakeStoreWorker | None = None
 
         if role == KVConnectorRole.SCHEDULER:
-            client = LookupKeyClient(vllm_config)
             self.connector_scheduler = MooncakeStoreScheduler(
-                vllm_config, kv_cache_config, client
+                vllm_config, kv_cache_config
             )
             # Instances that never load KV from the store skip lookups.
-            if extra_config.get("enable_lookup", True):
+            if self.connector_scheduler.enable_lookup:
                 self.load_planner = StoreLoadPlanner(
-                    MooncakeKVStore(vllm_config, client), kv_cache_config, vllm_config
+                    MooncakeKVStore(vllm_config, self.connector_scheduler.client),
+                    kv_cache_config,
+                    vllm_config,
                 )
         else:
             self.connector_worker = MooncakeStoreWorker(vllm_config, kv_cache_config)
