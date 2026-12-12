@@ -660,6 +660,7 @@ def test_update_connector_output_and_take_events():
 def test_store_events_persist_across_polls():
     connector = object.__new__(mooncake_store_connector.MooncakeStoreConnector)
     connector.connector_scheduler = MagicMock()
+    connector.load_planner = None
     connector._kv_cache_events = None
     complete = _make_block_stored(b"complete", group_idx=0)
     pending = _make_block_stored(b"pending", group_idx=0)
@@ -894,6 +895,10 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         connector = mooncake_store_connector.MooncakeStoreConnector(
             vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
+    assert connector.load_planner is not None
+    connector.load_planner.bind_block_pools(
+        [BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)]
+    )
     init_none_hash(sha256)
     # 48 tokens: the hit may end at 32, so two keys are looked up.
     request = Request(
@@ -1466,7 +1471,7 @@ def test_finish_during_prefill_saves_only_completed_kv(
         kv_connector_extra_config={"save_decode_cache": save_decode_cache},
     )
     set_mtp_config(config)
-    with patch.object(mooncake_store_connector, "LookupKeyClient"):
+    with patch.object(scheduler, "LookupKeyClient"):
         connector = mooncake_store_connector.MooncakeStoreConnector(
             config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
@@ -1581,7 +1586,7 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
             ),
         ],
     )
-    with patch.object(mooncake_store_connector, "LookupKeyClient"):
+    with patch.object(scheduler, "LookupKeyClient"):
         connector = mooncake_store_connector.MooncakeStoreConnector(
             config,
             KVConnectorRole.SCHEDULER,
@@ -1709,7 +1714,7 @@ def test_store_uses_multi_connectors_final_hash_protocol(all_supported):
     )
     set_mtp_config(config, num_lookahead)
     kv_config = _make_kv_cache_config()
-    with patch.object(mooncake_store_connector, "LookupKeyClient"):
+    with patch.object(scheduler, "LookupKeyClient"):
         connector = KVConnectorFactory.create_connector(
             config,
             KVConnectorRole.SCHEDULER,
@@ -1735,7 +1740,7 @@ def test_lookahead_hashed_prefix_is_retried_without_new_blocks():
     )
     config.scheduler_config.async_scheduling = False
     set_mtp_config(config)
-    with patch.object(mooncake_store_connector, "LookupKeyClient") as lookup:
+    with patch.object(scheduler, "LookupKeyClient") as lookup:
         _never_hit(lookup.return_value)
         engine_scheduler = create_scheduler(config, num_blocks=16)
     init_none_hash(sha256)
@@ -1769,7 +1774,7 @@ def test_lookahead_hashed_prefix_is_retried_without_new_blocks():
 
 @pytest.mark.cpu_test
 def test_reset_running_requests_resumes_in_reporting_step():
-    with patch.object(mooncake_store_connector, "LookupKeyClient") as lookup:
+    with patch.object(scheduler, "LookupKeyClient") as lookup:
         _never_hit(lookup.return_value)
         engine_scheduler = create_scheduler(_make_vllm_config(), num_blocks=64)
     init_none_hash(sha256)

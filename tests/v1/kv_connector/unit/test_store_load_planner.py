@@ -94,11 +94,59 @@ def test_gpu_prefix_covers_a_hole_in_the_store():
     gpu_pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
     cached = gpu_pool.get_new_blocks(2)
     gpu_pool.cache_full_blocks(request, cached, 0, 2, 16, kv_cache_group_id=0)
-    planner.bind_gpu_block_pool(gpu_pool)
+    planner.bind_block_pools([gpu_pool])
 
     assert planner.get_num_new_matched_tokens(request, 32) == (32, True)
     keys, _ = _load_keys(planner, request, _blocks([1, 2, 3, 4, 5]), num_tokens=32)
     assert keys == [(0, 32, 48), (0, 48, 64)]
+
+
+def test_local_prefix_is_read_from_each_groups_own_pool():
+    """A group whose blocks live in a pool of its own (e.g. HiSparse host
+    blocks) finds its local prefix there."""
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["layer0"], _attention(16)),
+            make_kv_cache_group(["layer1"], _attention(32)),
+        ],
+    )
+    store = HeldKeysStore({(0, 48), (0, 64), (1, 64)})
+    planner = _planner(store, kv_cache_config)
+    request = create_request(num_tokens=80, block_size=16)
+    pools = [
+        BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+        for _ in range(2)
+    ]
+    pools[0].cache_full_blocks(
+        request, pools[0].get_new_blocks(2), 0, 2, 16, kv_cache_group_id=0
+    )
+    pools[1].cache_full_blocks(
+        request, pools[1].get_new_blocks(1), 0, 1, 32, kv_cache_group_id=1
+    )
+    planner.bind_block_pools(pools)
+
+    assert planner.get_num_new_matched_tokens(request, 32) == (32, True)
+
+
+def test_groups_the_store_does_not_hold_do_not_limit_the_hit():
+    """Groups outside external transfer are rebuilt after a load, so the store
+    is asked only about the transferable ones."""
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["layer0"], _attention(16)),
+            make_kv_cache_group(["layer1"], _attention(16), enable_kv_transfer=False),
+        ],
+    )
+    store = HeldKeysStore({(0, 16), (0, 32)})
+    planner = _planner(store, kv_cache_config)
+    request = create_request(num_tokens=48, block_size=16)
+
+    assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
+    assert {group_id for group_id, _, _ in store.asked} == {0}
 
 
 @pytest.mark.parametrize("extra_retained_tokens", [0, 16])

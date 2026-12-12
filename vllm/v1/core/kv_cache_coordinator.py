@@ -92,7 +92,7 @@ def replay_boundaries(
 
 def find_prefix_cache_hit(
     lookup_groups: Sequence[PrefixLookupGroup],
-    block_pool: CachedBlockLookup,
+    block_pools: Sequence[CachedBlockLookup],
     block_hashes: list[BlockHash],
     max_cache_hit_length: int,
     *,
@@ -100,18 +100,18 @@ def find_prefix_cache_hit(
     dcp_world_sizes: Sequence[int],
     num_request_tokens: int | None = None,
 ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-    """Find the longest prefix hit of `lookup_groups` in `block_pool`, using an
-    iterative fixed-point algorithm.
+    """Find the longest prefix hit of `lookup_groups` in their block pools, using
+    an iterative fixed-point algorithm.
 
     Each attention type either accepts the current candidate length or
     reduces it. If any type reduces the length, restart checks over all
     types. This converges because length monotonically decreases and is
     bounded below by 0.
 
-    `block_pool` is any view of cached blocks: the GPU block pool, or one that
-    also answers for blocks held outside it. `lookup_groups` are ordered as
-    `prefix_lookup_groups` returns them. `dcp_world_sizes` holds each KV cache
-    group's DCP sharding.
+    `block_pools` and `dcp_world_sizes` hold each KV cache group's cached blocks
+    and DCP sharding; a pool is the group's own, or a view that also answers
+    for blocks held outside it. `lookup_groups` are ordered as
+    `prefix_lookup_groups` returns them.
 
     Returns:
         A tuple containing:
@@ -154,7 +154,7 @@ def find_prefix_cache_hit(
                 block_hashes=block_hashes,
                 max_length=curr_hit_length,
                 kv_cache_group_ids=group_ids,
-                block_pool=block_pool,
+                block_pool=block_pools[first_group_id],
                 block_size=block_size,
                 manager_config=manager_config,
                 alignment_tokens=alignment_tokens,
@@ -181,6 +181,7 @@ def find_prefix_cache_hit(
         if group.manager_cls.retains_longer_hit:
             continue
         group_block_size = group.block_size * dcp_world_sizes[group.group_ids[0]]
+        block_pool = block_pools[group.group_ids[0]]
         num_blocks = cdiv(hit_length, group_block_size)
         partial_hash = (
             block_hashes[hit_length // block_pool.hash_block_size - 1]
@@ -278,6 +279,9 @@ class KVCacheCoordinator(ABC):
         )
         self.dcp_world_sizes = tuple(
             manager.dcp_world_size for manager in self.single_type_managers
+        )
+        self.block_pools = tuple(
+            manager.block_pool for manager in self.single_type_managers
         )
 
     def get_num_blocks_to_allocate(
@@ -861,7 +865,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         return find_prefix_cache_hit(
             self.attention_groups,
-            self.block_pool,
+            self.block_pools,
             block_hashes,
             max_cache_hit_length,
             alignment_tokens=self._cache_hit_alignment_tokens,

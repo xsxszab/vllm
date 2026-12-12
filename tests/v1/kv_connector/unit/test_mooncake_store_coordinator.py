@@ -219,12 +219,11 @@ def test_store_mask_fast_path_all_block_sizes_equal_lcm():
 
 
 def test_store_mask_fast_path_single_attention_group():
-    """Two groups sharing the same SWA spec collapse to one attention group;
-    no lcm filter applies, every chunk is True."""
+    """Two groups sharing the same SWA spec: no lcm filter applies, every chunk
+    is True."""
     swa = _swa(block_size=16, sliding_window=32)
     groups = [_group(["L0"], swa), _group(["L1"], swa)]
     coord = _make_coord(groups, hash_block_size=16)
-    assert len(coord.attention_groups) == 1
     masks = coord.store_mask(64)
     assert masks == (None, None)
 

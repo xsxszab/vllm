@@ -754,9 +754,8 @@ def make_store_load_planner(
             kv_connector="MooncakeStoreConnector", kv_role="kv_both"
         )
     planner = StoreLoadPlanner(store, kv_cache_config, vllm_config)
-    planner.bind_gpu_block_pool(
-        BlockPool(num_gpu_blocks=1, enable_caching=True, hash_block_size=1)
-    )
+    pool = BlockPool(num_gpu_blocks=1, enable_caching=True, hash_block_size=1)
+    planner.bind_block_pools([pool] * len(kv_cache_config.kv_cache_groups))
     return planner
 
 

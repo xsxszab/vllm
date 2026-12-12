@@ -7,7 +7,7 @@ the GPU prefix cache and the store together; the store only answers which keys
 it holds (`KVStoreConnector`).
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -142,14 +142,19 @@ class StoreLoadPlanner:
             group.block_size * dcp_world_size
             for group, dcp_world_size in zip(groups, self._dcp_world_sizes)
         )
-        # An external hit must cover every block its allocation restores.
+        # Stores hold the transferable groups; the others are rebuilt from them
+        # after a load. An external hit must cover every block its allocation
+        # restores.
+        store_group_ids = set(kv_cache_config.prefix_cacheable_group_ids)
         self._lookup_groups = [
             group._replace(
                 manager_config=group.manager_cls.external_hit_config(
                     group.manager_config
-                )
+                ),
+                group_ids=[i for i in group.group_ids if i in store_group_ids],
             )
             for group in prefix_lookup_groups(groups)
+            if not store_group_ids.isdisjoint(group.group_ids)
         ]
         self._scheduler_block_size, self._hash_block_size = (
             resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
@@ -157,7 +162,8 @@ class StoreLoadPlanner:
         self._alignment = (
             kv_cache_config.cache_hit_alignment_tokens or self._scheduler_block_size
         )
-        self._gpu_pool: BlockPool | None = None
+        # Each KV cache group's block pool.
+        self._block_pools: Sequence[BlockPool] = ()
         self._lookups: dict[str, _Lookup] = {}
         self._jobs: list[StoreLoadJob] = []
         self._loading: set[str] = set()
@@ -165,8 +171,9 @@ class StoreLoadPlanner:
         # may keep reporting the key while its read keeps failing.
         self._load_failed: set[str] = set()
 
-    def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
-        self._gpu_pool = gpu_block_pool
+    def bind_block_pools(self, block_pools: Sequence[BlockPool]) -> None:
+        """Bind each KV cache group's block pool (`KVCacheCoordinator.block_pools`)."""
+        self._block_pools = block_pools
 
     def on_new_request(self, request: "Request") -> None:
         lookup = self._lookup(request)
@@ -374,17 +381,21 @@ class StoreLoadPlanner:
     ) -> tuple[int, list[KVKey]]:
         """The longest hit over the GPU prefix cache up to `num_local_tokens`
         and the store after it, and the store keys it loads."""
-        assert self._gpu_pool is not None, "bind_gpu_block_pool() was not called"
+        assert self._block_pools, "bind_block_pools() was not called"
         block_hashes = request.block_hashes
+        views: dict[int, _StoreView] = {}
+        for pool in self._block_pools:
+            if id(pool) not in views:
+                views[id(pool)] = _StoreView(
+                    pool,
+                    self._hash_block_size,
+                    lookup.ends,
+                    num_local_tokens,
+                    available,
+                )
         hit_blocks, num_hit_tokens, _ = find_prefix_cache_hit(
             self._lookup_groups,
-            _StoreView(
-                self._gpu_pool,
-                self._hash_block_size,
-                lookup.ends,
-                num_local_tokens,
-                available,
-            ),
+            [views[id(pool)] for pool in self._block_pools],
             block_hashes,
             request.get_max_cache_hit_length(),
             alignment_tokens=self._alignment,
