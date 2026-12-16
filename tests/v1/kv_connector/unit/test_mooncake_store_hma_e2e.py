@@ -26,6 +26,7 @@ from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
     _ADDR0,
     _ADDR1,
     _handoff_save,
+    _make_store_sending_thread,
     _prefix_save,
     _rank_local_db,
     _run_store_req,
@@ -213,14 +214,11 @@ def _save(
     group_put_steps: list[int] | None = None,
 ) -> KVCacheStoreSendingThread:
     """Run `save` through a sending thread over `token_dbs` and `store`."""
-    thread = KVCacheStoreSendingThread(
-        store_service=MooncakeStoreService(store),
-        store_group_ids=store_group_ids or {i: i for i in range(len(token_dbs))},
+    thread = _make_store_sending_thread(
+        store,
         token_databases=token_dbs,
-        block_size=16,
-        tp_rank=0,
-        group_put_steps=group_put_steps or [1] * len(token_dbs),
-        ready_event=threading.Event(),
+        store_group_ids=store_group_ids,
+        group_put_steps=group_put_steps,
         replicate_config=MagicMock(),
     )
     _run_store_req(thread, save)

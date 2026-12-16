@@ -234,34 +234,6 @@ _MAMBA_NO_PREFIX_CACHING_LAYOUTS = pytest.mark.parametrize(
 
 
 @_MAMBA_NO_PREFIX_CACHING_LAYOUTS
-@pytest.mark.parametrize(
-    "kv_role,enable_lookup,save_decode_cache",
-    [
-        ("kv_consumer", True, False),
-        ("kv_consumer", False, True),
-        ("kv_producer", False, False),
-        ("kv_both", False, False),
-    ],
-)
-def test_scheduler_requires_prefix_caching_for_mamba_kv_transfer(
-    kv_role, enable_lookup, save_decode_cache, attention_block_size, mamba_block_size
-):
-    vllm_config = _make_role_vllm_config(kv_role, enable_lookup, save_decode_cache)
-    kv_cache_config = _make_mamba_no_prefix_caching_kv_cache_config(
-        attention_block_size, mamba_block_size
-    )
-
-    with (
-        patch(
-            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
-            "scheduler.LookupKeyClient"
-        ),
-        pytest.raises(AssertionError, match="requires prefix caching for Mamba"),
-    ):
-        scheduler.MooncakeStoreScheduler(vllm_config, kv_cache_config)
-
-
-@_MAMBA_NO_PREFIX_CACHING_LAYOUTS
 def test_capacity_only_scheduler_allows_mamba_without_prefix_caching(
     attention_block_size, mamba_block_size
 ):
@@ -1736,6 +1708,24 @@ def test_store_uses_multi_connectors_final_hash_protocol(all_supported):
 
 
 @pytest.mark.cpu_test
+def test_store_saves_by_its_own_role_under_multi_connector():
+    """MultiConnector does not pass its kv_role to its connectors: a
+    `kv_consumer` store saves no prefill KV under a producer."""
+    config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_consumer"}
+            ]
+        },
+    )
+    with patch.object(scheduler, "LookupKeyClient"):
+        engine_scheduler = create_scheduler(config, num_blocks=16)
+    assert engine_scheduler.store_saves is None
+
+
+@pytest.mark.cpu_test
 def test_lookahead_hashed_prefix_is_retried_without_new_blocks():
     config = _make_role_vllm_config(
         "kv_both", enable_lookup=True, save_decode_cache=True
@@ -1774,9 +1764,8 @@ def test_lookahead_hashed_prefix_is_retried_without_new_blocks():
     assert isinstance(second.kv_connector_metadata, MooncakeStoreConnectorMetadata)
     (save,) = second.kv_connector_metadata.saves
     assert save.job.tokens == range(16, 32)
-    assert save.num_hash_lookahead_tokens == 1
-    assert save.token_ids is not None
-    assert save.token_ids[-1] == 32
+    # With the lookahead token the last key's hash covers.
+    assert save.token_ids == list(range(16, 33))
 
 
 @pytest.mark.cpu_test

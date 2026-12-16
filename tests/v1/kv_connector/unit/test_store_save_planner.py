@@ -141,8 +141,8 @@ def test_consumer_without_decode_saves_saves_nothing():
     assert scheduler.store_saves is None
 
 
-@pytest.mark.parametrize(("max_offload_tokens", "end"), [(20, 16), (0, None)])
-def test_offload_cap_bounds_the_saved_prefix(max_offload_tokens, end):
+@pytest.mark.parametrize(("max_offload_tokens", "ends"), [(20, [16]), (0, [])])
+def test_offload_cap_bounds_the_saved_prefix(max_offload_tokens, ends):
     scheduler, store = _scheduler()
     request = create_request(num_tokens=40, block_size=16)
     request.kv_transfer_params = {"max_offload_tokens": max_offload_tokens}
@@ -150,7 +150,7 @@ def test_offload_cap_bounds_the_saved_prefix(max_offload_tokens, end):
 
     jobs = _step(scheduler, store)
 
-    assert [job.tokens.stop for job in jobs if job.tokens] == ([end] if end else [])
+    assert [job.tokens.stop for job in jobs if job.tokens] == ends
 
 
 def test_blocks_stay_held_until_the_store_finishes_the_job():
@@ -317,4 +317,4 @@ def test_handed_off_states_are_saved_by_phase(
 
     assert [
         [key.end for key in job.keys] for job in store.saves if job.tokens is None
-    ] == ([saved_boundaries] if saved_boundaries else [])
+    ] == [saved_boundaries]

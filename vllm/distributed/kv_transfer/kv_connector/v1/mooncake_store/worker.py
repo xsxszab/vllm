@@ -10,6 +10,7 @@ Includes the store worker, transfer threads, lookup server,
 and MooncakeDistributedStore integration.
 """
 
+import bisect
 import dataclasses
 import functools
 import itertools
@@ -634,6 +635,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
+        num_hash_lookahead_tokens: int = 0,
     ):
         super().__init__(
             store_service.store,
@@ -666,6 +668,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # scheduler can release the blocks it holds for those jobs.
         self._completed_saves: dict[int, int] = {}
         self.enable_kv_event = enable_kv_event
+        # Tokens past a block that its `BlockStored` event carries.
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         # Caller always passes a non-None ReplicateConfig — see
         # MooncakeStoreWorker.__init__ where store_replicate_config is built.
         self.replicate_config = replicate_config
@@ -784,21 +788,17 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._skip_store_requests.clear()
         return True
 
-    def _job_keys(
-        self, save: SaveJob
-    ) -> Iterator[tuple[int, int, list[int], list[int]]]:
+    def _job_keys(self, save: SaveJob) -> Iterator[tuple[int, list[int], list[int]]]:
         """The job's keys of each group this rank stores: (token database
-        index, block size, key ends, their GPU blocks)."""
+        index, key ends, their GPU blocks)."""
         keys = save.job.keys
         offset = 0
-        for group_id, block_size, ends in zip(
-            keys.group_ids, keys.block_sizes, keys.ends
-        ):
+        for group_id, ends in zip(keys.group_ids, keys.ends):
             block_ids = save.job.block_ids[offset : offset + len(ends)]
             offset += len(ends)
             g_idx = self.store_group_ids[group_id]
             if self.group_participates[g_idx]:
-                yield g_idx, block_size, ends, block_ids
+                yield g_idx, ends, block_ids
 
     def _boundary_puts(
         self, save: SaveJob
@@ -811,25 +811,22 @@ class KVCacheStoreSendingThread(KVTransferThread):
         """
         block_hashes = save.job.keys.block_hashes
         puts: list[tuple[str, list[int], list[int], KeyMetadata]] = []
-        for g_idx, _, ends, block_ids in self._job_keys(save):
+        for g_idx, ends, block_ids in self._job_keys(save):
             db = self.token_databases[g_idx]
-            hash_block_size = db.hash_block_size
             # Distribute across ranks by the same rule as prefix chunks.
             put_step = self.group_put_steps[g_idx]
             put_step_rank = (self.tp_rank + g_idx) % put_step
             shard_ids = db.store_layout.local_shard_ids
             block_size = db.store_layout.block_size
             for num_tokens, block_id in zip(ends, block_ids):
-                assert num_tokens % hash_block_size == 0, (
-                    f"Boundary put at {num_tokens} tokens is not a multiple of "
-                    f"the hash block size {hash_block_size}"
-                )
                 block_start = (cdiv(num_tokens, block_size) - 1) * block_size
-                for start in range(block_start, num_tokens, db.chunk_size):
-                    if start // db.chunk_size % put_step != put_step_rank:
-                        continue
-                    end = min(start + db.chunk_size, num_tokens)
-                    key_hash = block_hashes[end // hash_block_size - 1]
+                for start, end, key_hash in db.process_tokens(
+                    num_tokens,
+                    block_hashes,
+                    block_start,
+                    put_step=put_step,
+                    put_step_rank=put_step_rank,
+                ):
                     addrs, sizes, _ = db.store_layout.prepare_values(
                         [(start - block_start, end - block_start)] * len(shard_ids),
                         [block_id],
@@ -1024,19 +1021,18 @@ class KVCacheStoreSendingThread(KVTransferThread):
             # Token database index -> its block table, by block index.
             group_block_tables: dict[int, list[int]] = {}
             missing_source_blocks = False
-            for g_idx, key_block_size, key_ends, key_block_ids in self._job_keys(save):
+            for g_idx, key_ends, key_block_ids in self._job_keys(save):
                 db = self.token_databases[g_idx]
-                layout_block_size = db.store_layout.block_size
+                block_size = db.store_layout.block_size
                 block_table = group_block_tables[g_idx] = [NULL_BLOCK_ID] * (
-                    tokens.stop // layout_block_size
+                    tokens.stop // block_size
                 )
                 # Rotate the stride phase per group to balance load across ranks.
                 put_step = self.group_put_steps[g_idx]
                 put_step_rank = (self.tp_rank + g_idx) % put_step
-                for key_end, block_id in zip(key_ends, key_block_ids):
-                    block_start = key_end - key_block_size
-                    if block_start < save_start:
-                        continue
+                first = bisect.bisect_left(key_ends, save_start + block_size)
+                for key_end, block_id in zip(key_ends[first:], key_block_ids[first:]):
+                    block_start = key_end - block_size
                     if block_id == NULL_BLOCK_ID:
                         missing_source_blocks = True
                         logger.debug(
@@ -1044,15 +1040,17 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             "(req=%s, group=%d, block=%d)",
                             req_id,
                             g_idx,
-                            block_start // layout_block_size,
+                            block_start // block_size,
                         )
                         continue
-                    block_table[block_start // layout_block_size] = block_id
-                    for start in range(block_start, key_end, db.chunk_size):
-                        if start // db.chunk_size % put_step != put_step_rank:
-                            continue
-                        end = min(start + db.chunk_size, key_end)
-                        block_hash = block_hashes[end // db.hash_block_size - 1]
+                    block_table[block_start // block_size] = block_id
+                    for start, end, block_hash in db.process_tokens(
+                        key_end,
+                        block_hashes,
+                        block_start,
+                        put_step=put_step,
+                        put_step_rank=put_step_rank,
+                    ):
                         for store_shard_id in db.store_layout.local_shard_ids:
                             starts.append(start)
                             ends.append(end)
@@ -1236,19 +1234,19 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         event_token_ids[s - token_ids_start : end - token_ids_start]
                         if event_token_ids is not None
                         and token_ids_start <= s
-                        and end + save.num_hash_lookahead_tokens <= token_ids_end
+                        and end + self.num_hash_lookahead_tokens <= token_ids_end
                         else []
                     )
                     lookahead_token_ids = None
                     if (
                         token_ids
-                        and save.num_hash_lookahead_tokens
+                        and self.num_hash_lookahead_tokens
                         and event_token_ids is not None
                     ):
                         offset = end - token_ids_start
                         lookahead_token_ids = [
                             event_token_ids[
-                                offset : offset + save.num_hash_lookahead_tokens
+                                offset : offset + self.num_hash_lookahead_tokens
                             ]
                         ]
                     stored_events.append(
@@ -1833,6 +1831,7 @@ class MooncakeStoreWorker:
         self.enable_kv_events = False
         if kv_event_config and kv_event_config.enable_kv_cache_events:
             self.enable_kv_events = True
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
         self.kv_send_thread: KVCacheStoreSendingThread | None = None
         # Pool of load-receive threads
@@ -2402,6 +2401,7 @@ class MooncakeStoreWorker:
                 group_participates=[
                     group.prefix_cacheable for group in self._kv_cache_groups
                 ],
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             )
             self.kv_send_thread.start()
 

@@ -46,6 +46,7 @@ class MooncakeKVStore(KVStoreConnector):
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self._client = client
         self._loads_enabled = extra_config.get("enable_lookup", True)
+        self._saves_prefill = vllm_config.kv_transfer_config.kv_role != "kv_consumer"
         self._saves_decode = extra_config.get("save_decode_cache", False)
         self._non_block = extra_config.get("lookup_async", False)
         self._lookup_mode = (
@@ -68,6 +69,10 @@ class MooncakeKVStore(KVStoreConnector):
     @property
     def loads(self) -> bool:
         return self._loads_enabled
+
+    @property
+    def saves_prefill(self) -> bool:
+        return self._saves_prefill
 
     @property
     def saves_decode(self) -> bool:
@@ -104,10 +109,9 @@ class MooncakeKVStore(KVStoreConnector):
         save = SaveJob(job)
         lookahead = self._num_event_lookahead_tokens
         if lookahead is not None and job.tokens is not None:
-            save.token_ids = list(
-                request.all_token_ids[job.tokens.start : job.tokens.stop + lookahead]
-            )
-            save.num_hash_lookahead_tokens = lookahead
+            save.token_ids = request.all_token_ids[
+                job.tokens.start : job.tokens.stop + lookahead
+            ]
         self._saves.append(save)
         self._unfinished_saves[job.job_id] = self._num_workers
 

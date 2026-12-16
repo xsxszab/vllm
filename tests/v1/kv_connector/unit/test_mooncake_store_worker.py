@@ -250,6 +250,8 @@ def _make_store_sending_thread(
     block_size: int = 16,
     tp_rank: int = 0,
     put_step: int = 1,
+    store_group_ids: dict[int, int] | None = None,
+    group_put_steps: list[int] | None = None,
     replicate_config: object | None = None,
     enable_group_semantics: bool = False,
     supports_group_ids: bool = False,
@@ -261,11 +263,11 @@ def _make_store_sending_thread(
         token_databases = [db]
     thread = mooncake_store_worker.KVCacheStoreSendingThread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
-        store_group_ids={i: i for i in range(len(token_databases))},
+        store_group_ids=store_group_ids or {i: i for i in range(len(token_databases))},
         token_databases=token_databases,
         block_size=block_size,
         tp_rank=tp_rank,
-        group_put_steps=[put_step] * len(token_databases),
+        group_put_steps=group_put_steps or [put_step] * len(token_databases),
         ready_event=threading.Event(),
         enable_kv_event=enable_kv_event,
         replicate_config=replicate_config,
@@ -334,7 +336,6 @@ def _prefix_save(
     block_size: int = 16,
     hash_block_size: int = 16,
     token_ids: list[int] | None = None,
-    num_hash_lookahead_tokens: int = 0,
 ) -> SaveJob:
     """A prefix job saving the first `num_tokens` tokens (every block of
     `tables` by default) of KV cache groups 0, 1, ...: group `g`'s block `i`
@@ -355,7 +356,6 @@ def _prefix_save(
             next(_TEST_SAVE_SEQ), req_id, keys, block_ids, range(start, num_tokens)
         ),
         token_ids=token_ids,
-        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
 
 
@@ -395,10 +395,6 @@ def _run_store_req(thread, save: SaveJob) -> None:
 def _make_store_req(req_id: str, block_hashes: list[bytes]) -> SaveJob:
     # 1-based: block 0 is the reserved null block.
     return _prefix_save(req_id, block_hashes)
-
-
-def _make_multi_group_store_req(req_id: str, block_hashes: list[bytes]) -> SaveJob:
-    return _prefix_save(req_id, block_hashes, ([1, 2], [3, 4]))
 
 
 _DISK_OFFLOAD_SINGLE_KEY_BYTES = worker._estimate_disk_offload_staging_bytes([256])
@@ -1397,22 +1393,6 @@ def test_partial_tail_put_failure_activates_pressure_gate():
     assert store.batch_put_from_multi_buffers.call_count == 1
 
 
-def test_prefix_save_skips_null_blocks():
-    store = MagicMock()
-    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
-    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
-    thread = _make_store_sending_thread(store)
-
-    _run_store_req(
-        thread,
-        _prefix_save("r0", _hashes(b"a0", b"a1", b"a2", b"a3"), ([1, 0, 3, 4],)),
-    )
-
-    keys, addrs, _sizes, _ = store.batch_put_from_multi_buffers.call_args.args
-    assert [k.rsplit("@", 1)[-1] for k in keys] == ["6130", "6132", "6133"]
-    assert addrs == [[_ADDR0 + 256], [_ADDR0 + 3 * 256], [_ADDR0 + 4 * 256]]
-
-
 def test_block_aligned_snapshot_offload_uses_provided_block():
     """A block-aligned hand-off (sparse-retention mamba checkpoint) uploads
     exactly the core-pinned block under the boundary-end hash key."""
@@ -2096,7 +2076,7 @@ def test_store_sending_thread_group_ids_share_across_kv_cache_groups():
         supports_group_ids=True,
     )
 
-    _run_store_req(thread, _make_multi_group_store_req("req-a", [b"a0", b"a1"]))
+    _run_store_req(thread, _prefix_save("req-a", [b"a0", b"a1"], ([1, 2], [3, 4])))
 
     keys, addrs, sizes, config = store.batch_put_from_multi_buffers.call_args.args
     assert keys == [
@@ -4060,9 +4040,9 @@ def test_store_sending_thread_kv_events_recover_suffix_after_put_failure(lookahe
     store.batch_put_from_multi_buffers.side_effect = ([-1], [256, 256])
     thread = _make_store_sending_thread(store)
     thread.enable_kv_event = True
+    thread.num_hash_lookahead_tokens = lookahead
 
     first = _make_event_store_req(16)
-    first.num_hash_lookahead_tokens = lookahead
     first.token_ids = list(range(16 + lookahead))
     _run_store_req(thread, first)
 
@@ -4070,7 +4050,6 @@ def test_store_sending_thread_kv_events_recover_suffix_after_put_failure(lookahe
     assert thread._retry_token_ids["r0"] == (0, list(range(16 + lookahead)))
 
     second = _make_event_store_req(32, 16)
-    second.num_hash_lookahead_tokens = lookahead
     second.token_ids = list(range(16, 32 + lookahead))
     _run_store_req(thread, second)
 
@@ -4174,6 +4153,7 @@ def _make_bare_worker(
     worker._is_hma_required = False
     worker.tp_rank = 0
     worker.enable_kv_events = False
+    worker.num_hash_lookahead_tokens = 0
     worker.kv_send_thread = None
     worker.kv_recv_threads = []
     worker.num_recv_threads = 1

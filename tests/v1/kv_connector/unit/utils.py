@@ -772,7 +772,8 @@ class MockStoreKVConnector(MockKVConnector):
         super().__init__(*args, **kwargs)
         extra_config = self._kv_transfer_config.kv_connector_extra_config
         self._store = HeldKeysStore(
-            saves_decode=extra_config.get("save_decode_cache", False)
+            saves_prefill=self._kv_transfer_config.kv_role != "kv_consumer",
+            saves_decode=extra_config.get("save_decode_cache", False),
         )
 
     @property
@@ -791,9 +792,13 @@ class HeldKeysStore(KVStoreConnector):
     `finished_saves` finished."""
 
     def __init__(
-        self, held: Iterable[tuple[int, int]] = (), saves_decode: bool = False
+        self,
+        held: Iterable[tuple[int, int]] = (),
+        saves_prefill: bool = True,
+        saves_decode: bool = False,
     ):
         self.held = set(held)
+        self._saves_prefill = saves_prefill
         self._saves_decode = saves_decode
         self.saves: list[StoreSaveJob] = []
         self.finished_saves: list[int] = []
@@ -840,6 +845,10 @@ class HeldKeysStore(KVStoreConnector):
 
     def discard_lookup(self, request_id):
         self.discarded.append(request_id)
+
+    @property
+    def saves_prefill(self) -> bool:
+        return self._saves_prefill
 
     @property
     def saves_decode(self) -> bool:

@@ -197,9 +197,15 @@ class KVStoreConnector(ABC):
         return True
 
     @property
+    def saves_prefill(self) -> bool:
+        """Whether the store saves the KV a request computes while it
+        prefills."""
+        return True
+
+    @property
     def saves_decode(self) -> bool:
-        """Whether the store saves the KV a request computes while it decodes,
-        besides its prefill. A `kv_consumer` engine saves only that KV."""
+        """Whether the store saves the KV a request computes while it
+        decodes."""
         return False
 
     @abstractmethod

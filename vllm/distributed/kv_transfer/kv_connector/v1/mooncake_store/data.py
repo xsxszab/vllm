@@ -130,7 +130,6 @@ class SaveJob:
     # For `BlockStored` events: the request's tokens from `job.tokens.start`,
     # with the lookahead tokens the last key's hash covers.
     token_ids: list[int] | None = None
-    num_hash_lookahead_tokens: int = 0
     # Recorded after the forward of the step the job is sent with.
     current_event: torch.cuda.Event | None = None
 
