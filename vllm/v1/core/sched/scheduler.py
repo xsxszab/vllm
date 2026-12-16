@@ -26,6 +26,7 @@ from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
+from vllm.distributed.kv_transfer.kv_connector.store.saves import StoreSavePlanner
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -186,8 +187,9 @@ class Scheduler(SchedulerInterface):
         # will have a corresponding KVConnector with Role=WORKER.
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
         self.connector = None
-        # Plans the loads of the connector's KV store side, if any.
+        # Plan the loads and saves of the connector's KV store side, if any.
         self.store_loads: StoreLoadPlanner | None = None
+        self.store_saves: StoreSavePlanner | None = None
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
@@ -426,8 +428,12 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
             if (store := self.connector.store_connector) is not None:
-                self.store_loads = StoreLoadPlanner(
-                    store, self.kv_cache_config, self.vllm_config
+                if store.loads:
+                    self.store_loads = StoreLoadPlanner(
+                        store, self.kv_cache_config, self.vllm_config
+                    )
+                self.store_saves = StoreSavePlanner.create(
+                    store, self.kv_cache_config, self.vllm_config, self.kv_cache_manager
                 )
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
@@ -2006,6 +2012,8 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             if self.kv_checksum is not None:
                 self.kv_checksum.on_scheduled(scheduler_output, self.requests)
+            if self.store_saves is not None:
+                self.store_saves.schedule(scheduler_output, self.requests)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
@@ -3777,6 +3785,7 @@ class Scheduler(SchedulerInterface):
             or self.has_finished_requests()
             or bool(self.dropped_streaming_updates)
             or (self.connector is not None and self.connector.has_pending_push_work())
+            or (self.store_saves is not None and self.store_saves.has_pending_saves())
             or (
                 self.ec_connector is not None
                 and self.ec_connector.has_pending_push_work()
@@ -4000,6 +4009,10 @@ class Scheduler(SchedulerInterface):
         if self.store_loads is not None:
             # Cancel its lookups now: one queued behind a slow lookup never runs.
             self.store_loads.discard(request.request_id)
+        if self.store_saves is not None:
+            self.store_saves.request_finished(
+                request, block_ids, finished_partial_tails
+            )
         if not isinstance(self.connector, SupportsHMA):
             # NOTE(Kuntai): We should deprecate this code path after we enforce
             # all connectors to support HMA.
@@ -4252,6 +4265,8 @@ class Scheduler(SchedulerInterface):
         """
         if self.connector is not None:
             self.connector.update_connector_output(kv_connector_output)
+            if self.store_saves is not None:
+                self.store_saves.update()
 
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():

@@ -3,18 +3,22 @@
 """The boundary between core and a KV store.
 
 A store answers which keys it holds and keeps the keys it will serve from
-being evicted; core hands it a `StoreLoadJob` per load. Which keys a request
-can use is decided by core's prefix-cache rules (`find_prefix_cache_hit`),
-never by the store.
+being evicted; core hands it a `StoreLoadJob` per load and a `StoreSaveJob`
+per save. Which keys a request can use or save is decided by core's
+prefix-cache rules (`find_prefix_cache_hit`, `reachable_block_mask`), never by
+the store.
 """
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple, overload
+from typing import TYPE_CHECKING, NamedTuple, overload
 
 from vllm.v1.core.kv_cache_utils import BlockHash
+
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
 
 
 class KVKey(NamedTuple):
@@ -96,6 +100,29 @@ class StoreLoadJob:
     block_ids: list[int]
 
 
+@dataclass
+class StoreSaveJob:
+    """KV to copy from a request's GPU blocks into a store: `block_ids[i]` is
+    the GPU block of `keys[i]` in its group, or the null block if the request
+    no longer holds it. Core keeps the blocks until the store reports the job
+    finished (`KVStoreConnector.take_finished_saves`).
+
+    A prefix job (`tokens` set) saves the request's prefix up to
+    `tokens.stop`: its keys are every key of that prefix a later hit can read,
+    including those of the request's earlier prefix jobs, which end at or
+    before `tokens.start`. A store may skip the keys an earlier prefix job of
+    the request saved. Any other job saves the KV the KV cache manager hands
+    off at a boundary inside the prompt or at a state checkpoint: the blocks
+    named in it, once.
+    """
+
+    job_id: int
+    request_id: str
+    keys: KVKeys
+    block_ids: list[int]
+    tokens: range | None = None
+
+
 class LookupResult(enum.Enum):
     HIT = enum.auto()
     MISS = enum.auto()
@@ -163,3 +190,24 @@ class KVStoreConnector(ABC):
         """Drop the request's lookup state: its load is planned, another
         source loads its tokens, or it finished. Keys that `prepare_load` kept
         stay kept. Repeated calls are safe."""
+
+    @property
+    def loads(self) -> bool:
+        """Whether core looks up and loads keys from the store."""
+        return True
+
+    @property
+    def saves_decode(self) -> bool:
+        """Whether the store saves the KV a request computes while it decodes,
+        besides its prefill. A `kv_consumer` engine saves only that KV."""
+        return False
+
+    @abstractmethod
+    def save(self, request: "Request", job: StoreSaveJob) -> None:
+        """Copy `job`'s keys from its blocks into the store. `request` is the
+        job's request; its tokens do not change before the call returns."""
+
+    @abstractmethod
+    def take_finished_saves(self) -> Iterable[int]:
+        """The ids of the jobs every worker has finished, saved or not, since
+        the last call. Core frees their blocks."""

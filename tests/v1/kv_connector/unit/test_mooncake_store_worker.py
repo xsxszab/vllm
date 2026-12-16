@@ -10,7 +10,7 @@ import queue
 import sys
 import threading
 import types
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -26,7 +26,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
     mamba_layer,
-    sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.test_mooncake_store_layout import _rank_local_layout
 from tests.v1.kv_connector.unit.utils import (
@@ -42,6 +41,7 @@ from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKeys,
     StoreLoadJob,
+    StoreSaveJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
@@ -56,10 +56,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BlobBlockHashes,
-    BoundaryPut,
     ChunkedTokenDatabase,
-    ReqMeta,
-    RequestTracker,
+    SaveJob,
     store_group_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
@@ -75,9 +73,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import 
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MODE,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
-    _partial_tail_non_mamba_puts,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
 from vllm.platforms import current_platform
@@ -157,17 +152,6 @@ class _RecordingBlockHashes:
             raise IndexError(idx)
         self.accessed.append(idx)
         return self.values[idx]
-
-
-def _default_send_coord() -> mooncake_store_worker.MooncakeStoreCoordinator:
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
-    spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    return mooncake_store_worker.MooncakeStoreCoordinator(
-        [make_kv_cache_group(["layer0"], spec)],
-        scheduler_block_size=16,
-        hash_block_size=16,
-    )
 
 
 def _make_tp_shared_db(
@@ -262,7 +246,6 @@ class _TestRequestQueue(queue.Queue[object]):
 def _make_store_sending_thread(
     store: MagicMock,
     *,
-    coord: mooncake_store_worker.MooncakeStoreCoordinator | None = None,
     token_databases: list[ChunkedTokenDatabase] | None = None,
     block_size: int = 16,
     tp_rank: int = 0,
@@ -270,23 +253,19 @@ def _make_store_sending_thread(
     replicate_config: object | None = None,
     enable_group_semantics: bool = False,
     supports_group_ids: bool = False,
-    kv_role: str = "kv_producer",
     enable_kv_event: bool = False,
     record_operation: Callable[..., None] | None = None,
 ) -> mooncake_store_worker.KVCacheStoreSendingThread:
-    if coord is None:
-        coord = _default_send_coord()
     if token_databases is None:
         db = _rank_local_db(KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=16)
         token_databases = [db]
     thread = mooncake_store_worker.KVCacheStoreSendingThread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
+        store_group_ids={i: i for i in range(len(token_databases))},
         token_databases=token_databases,
         block_size=block_size,
-        coord=coord,
         tp_rank=tp_rank,
         group_put_steps=[put_step] * len(token_databases),
-        kv_role=kv_role,
         ready_event=threading.Event(),
         enable_kv_event=enable_kv_event,
         replicate_config=replicate_config,
@@ -345,63 +324,81 @@ def _make_load_req(
 _TEST_SAVE_SEQ = itertools.count(1)
 
 
-def _run_store_req(thread, req_meta: ReqMeta) -> None:
-    """Register, enqueue and run a store job the way the worker does."""
-    if req_meta.store_job_id is None:
-        req_meta.store_job_id = next(_TEST_SAVE_SEQ)
-    thread.add_request(req_meta)
+def _prefix_save(
+    req_id: str,
+    block_hashes: Sequence[bytes],
+    tables: tuple[list[int], ...] = ([1, 2],),
+    *,
+    num_tokens: int | None = None,
+    start: int = 0,
+    block_size: int = 16,
+    hash_block_size: int = 16,
+    token_ids: list[int] | None = None,
+    num_hash_lookahead_tokens: int = 0,
+) -> SaveJob:
+    """A prefix job saving the first `num_tokens` tokens (every block of
+    `tables` by default) of KV cache groups 0, 1, ...: group `g`'s block `i`
+    from GPU block `tables[g][i]`."""
+    if num_tokens is None:
+        num_tokens = len(tables[0]) * block_size
+    num_blocks = num_tokens // block_size
+    keys = KVKeys(
+        tuple(range(len(tables))),
+        (block_size,) * len(tables),
+        tuple([(i + 1) * block_size for i in range(num_blocks)] for _ in tables),
+        block_hashes,
+        hash_block_size,
+    )
+    block_ids = [table[i] for table in tables for i in range(num_blocks)]
+    return SaveJob(
+        StoreSaveJob(
+            next(_TEST_SAVE_SEQ), req_id, keys, block_ids, range(start, num_tokens)
+        ),
+        token_ids=token_ids,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+    )
+
+
+def _handoff_save(
+    req_id: str,
+    block_hashes: Sequence[bytes],
+    puts: Sequence[tuple[int, int, int]],
+    block_sizes: Sequence[int],
+    hash_block_size: int,
+) -> SaveJob:
+    """A handoff job of `puts` (KV cache group id, GPU block id, end token), in
+    groups of `block_sizes`."""
+    group_ids = sorted({group_id for group_id, _, _ in puts})
+    by_group = {
+        group_id: sorted((end, block_id) for g, block_id, end in puts if g == group_id)
+        for group_id in group_ids
+    }
+    keys = KVKeys(
+        tuple(group_ids),
+        tuple(block_sizes[group_id] for group_id in group_ids),
+        tuple([end for end, _ in by_group[group_id]] for group_id in group_ids),
+        block_hashes,
+        hash_block_size,
+    )
+    block_ids = [
+        block_id for group_id in group_ids for _, block_id in by_group[group_id]
+    ]
+    return SaveJob(StoreSaveJob(next(_TEST_SAVE_SEQ), req_id, keys, block_ids))
+
+
+def _run_store_req(thread, save: SaveJob) -> None:
+    """Register, enqueue and run a save job the way the worker does."""
+    thread.add_request(save)
     thread._handle_request(thread.request_queue.get())
 
 
-def _make_store_req(req_id: str, block_hashes: list[bytes]) -> ReqMeta:
-    # 1-based: block 0 is the reserved null block and the save skips it.
-    return ReqMeta(
-        req_id=req_id,
-        token_len_chunk=32,
-        block_ids=([1, 2],),
-        block_hashes=block_hashes,
-        can_save=True,
-    )
+def _make_store_req(req_id: str, block_hashes: list[bytes]) -> SaveJob:
+    # 1-based: block 0 is the reserved null block.
+    return _prefix_save(req_id, block_hashes)
 
 
-def _make_multi_group_store_req(req_id: str, block_hashes: list[bytes]) -> ReqMeta:
-    return ReqMeta(
-        req_id=req_id,
-        token_len_chunk=32,
-        block_ids=([1, 2], [3, 4]),
-        block_hashes=block_hashes,
-        can_save=True,
-    )
-
-
-def test_request_tracker_keeps_event_tokens_from_hybrid_checkpoint():
-    tracker = RequestTracker(
-        req_id="r0",
-        token_len=12,
-        allocated_block_ids=([1, 2],),
-        num_saved_tokens=8,
-        token_ids=list(range(16)),
-    )
-
-    first = ReqMeta.from_request_tracker(
-        tracker,
-        block_size=8,
-        hash_block_size=8,
-        block_hashes=_hashes(b"h0", b"h1"),
-    )
-    assert first is None
-    assert tracker.num_saved_tokens == 8
-
-    tracker.token_len = 16
-    second = ReqMeta.from_request_tracker(
-        tracker,
-        block_size=8,
-        hash_block_size=8,
-        block_hashes=_hashes(b"h0", b"h1"),
-    )
-    assert second is not None
-    assert second.token_ids_start == 8
-    assert second.token_ids == list(range(8, 16))
+def _make_multi_group_store_req(req_id: str, block_hashes: list[bytes]) -> SaveJob:
+    return _prefix_save(req_id, block_hashes, ([1, 2], [3, 4]))
 
 
 _DISK_OFFLOAD_SINGLE_KEY_BYTES = worker._estimate_disk_offload_staging_bytes([256])
@@ -1098,12 +1095,11 @@ def test_store_sending_thread_delta_saves_only_new_full_attention_chunks():
     thread._saved_offset["req-a"] = 32
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=64,
-            block_ids=([1, 2, 3, 4],),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
-            can_save=True,
+        _prefix_save(
+            "req-a",
+            _hashes(b"a0", b"a1", b"a2", b"a3"),
+            ([1, 2, 3, 4],),
+            num_tokens=64,
         ),
     )
 
@@ -1124,12 +1120,11 @@ def test_store_sending_thread_delta_strides_with_local_phase():
     thread._saved_offset["req-a"] = 16
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=64,
-            block_ids=([1, 2, 3, 4],),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
-            can_save=True,
+        _prefix_save(
+            "req-a",
+            _hashes(b"a0", b"a1", b"a2", b"a3"),
+            ([1, 2, 3, 4],),
+            num_tokens=64,
         ),
     )
 
@@ -1150,12 +1145,11 @@ def test_tp_sharded_group_saves_every_block_on_every_rank():
 
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=64,
-            block_ids=([1, 2, 3, 4],),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
-            can_save=True,
+        _prefix_save(
+            "req-a",
+            _hashes(b"a0", b"a1", b"a2", b"a3"),
+            ([1, 2, 3, 4],),
+            num_tokens=64,
         ),
     )
 
@@ -1176,12 +1170,11 @@ def test_store_sending_thread_retries_skipped_range_after_pressure():
 
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=16,
-            block_ids=([1],),
-            block_hashes=_hashes(b"a0"),
-            can_save=True,
+        _prefix_save(
+            "req-a",
+            _hashes(b"a0"),
+            ([1],),
+            num_tokens=16,
         ),
     )
 
@@ -1195,12 +1188,11 @@ def test_store_sending_thread_retries_skipped_range_after_pressure():
     # pressure (chunk 0) rather than losing it.
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=64,
-            block_ids=([1, 2, 3, 4],),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
-            can_save=True,
+        _prefix_save(
+            "req-a",
+            _hashes(b"a0", b"a1", b"a2", b"a3"),
+            ([1, 2, 3, 4],),
+            num_tokens=64,
         ),
     )
 
@@ -1212,15 +1204,6 @@ def test_store_sending_thread_retries_skipped_range_after_pressure():
     assert store.batch_put_from_multi_buffers.call_args.args[0] == keys
 
 
-def _resolve_partial_tail(thread, req: ReqMeta) -> ReqMeta:
-    """Add the tail's non-Mamba puts as the scheduler does before the worker."""
-    req.boundary_puts = [BoundaryPut(*put) for put in req.boundary_puts or []]
-    req.boundary_puts[:0] = _partial_tail_non_mamba_puts(
-        thread.coord, req, [db.store_layout.block_size for db in thread.token_databases]
-    )
-    return req
-
-
 def _make_partial_tail_send_thread(
     store,
     *,
@@ -1228,13 +1211,6 @@ def _make_partial_tail_send_thread(
     enable_group_semantics=False,
     supports_group_ids=False,
 ):
-    coord = SimpleNamespace(
-        enable_partial_hash_hits=True,
-        hash_block_size=4,
-        lcm_block_size=16,
-        mamba_group_ids={1},
-        num_hash_lookahead_tokens=0,
-    )
     db = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=4, hash_block_size=4
     )
@@ -1247,7 +1223,6 @@ def _make_partial_tail_send_thread(
     )
     return _make_store_sending_thread(
         store,
-        coord=coord,
         token_databases=[db, db_mamba],
         replicate_config=replicate_config,
         enable_group_semantics=enable_group_semantics,
@@ -1255,93 +1230,18 @@ def _make_partial_tail_send_thread(
     )
 
 
-def _make_partial_tail_req(block_ids: list[int]) -> ReqMeta:
-    return ReqMeta(
-        req_id="req-a",
-        token_len_chunk=0,
-        block_ids=(block_ids, [1]),
-        block_hashes=_hashes(b"a0", b"a1", b"a2"),
-        can_save=True,
-        boundary_puts=[BoundaryPut(1, 7, 12)],
-        num_prompt_tokens=13,
-        completed_token_len=13,
+def _partial_tail_save(block_ids: list[int]) -> SaveJob:
+    """The prompt's partial tail at the 12-token checkpoint of a 13-token
+    prompt, as core hands it off: the attention blocks up to it and the Mamba
+    state CoW-copied into block 7."""
+    return _handoff_save(
+        "req-a",
+        _hashes(b"a0", b"a1", b"a2"),
+        [(0, block_id, (i + 1) * 4) for i, block_id in enumerate(block_ids)]
+        + [(1, 7, 12)],
+        block_sizes=[4, 16],
+        hash_block_size=4,
     )
-
-
-def test_partial_tail_ignores_handoff_off_prompt_boundary():
-    """A Mamba hand-off away from the prompt checkpoint (a shared-prefix
-    junction) gets no attention tail; only its own Mamba put remains."""
-    store = MagicMock()
-    thread = _make_partial_tail_send_thread(store)
-    thread.coord.num_hash_lookahead_tokens = 1
-    req = _make_partial_tail_req([1, 2, 3])
-    req.boundary_puts = [BoundaryPut(1, 7, 8)]
-
-    assert _resolve_partial_tail(thread, req).boundary_puts == [(1, 7, 8)]
-
-
-def test_attention_tail_published_only_after_kv_completes():
-    store = MagicMock()
-    stored = set()
-    store.batch_is_exist.side_effect = lambda keys: [int(k in stored) for k in keys]
-
-    def put(keys, *args):
-        stored.update(keys)
-        return [256] * len(keys)
-
-    store.batch_put_from_multi_buffers.side_effect = put
-    thread = _make_partial_tail_send_thread(store)
-    thread.coord.num_hash_lookahead_tokens = 1
-    metadata = _make_partial_tail_req([1, 2, 3])
-    metadata.num_prompt_tokens = 13
-    metadata.completed_token_len = 8
-    metadata.boundary_puts = [BoundaryPut(1, 7, 8)]
-
-    assert thread._maybe_offload_boundary_states(
-        _resolve_partial_tail(thread, metadata)
-    )
-    mamba_key = thread.token_databases[1].store_layout.key_for(0, b"a1")
-    attention_key = thread.token_databases[0].store_layout.key_for(0, b"a2")
-    assert mamba_key in stored
-    assert attention_key not in stored
-
-    metadata.completed_token_len = 13
-    metadata.boundary_puts = None
-    metadata.publish_partial_tail = True
-    assert thread._maybe_offload_boundary_states(
-        _resolve_partial_tail(thread, metadata)
-    )
-    assert attention_key in stored
-    keys, addrs, *_ = store.batch_put_from_multi_buffers.call_args.args
-    assert addrs[keys.index(attention_key)] == [_ADDR0 + 3 * 256]
-    assert mamba_key not in keys
-
-
-def test_partial_tail_offload_skips_null_source_blocks():
-    store = MagicMock()
-    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
-    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
-    thread = _make_partial_tail_send_thread(store)
-
-    assert thread._maybe_offload_boundary_states(
-        _resolve_partial_tail(thread, _make_partial_tail_req([0, 2, 3]))
-    )
-
-    keys, addrs, _sizes, _replicate_config = (
-        store.batch_put_from_multi_buffers.call_args.args
-    )
-    assert keys == [
-        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6131",
-        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:0@6132",
-        "test-model@tp_rank:0@pcp0@dcp0@layers:0-2@group:1@6132",
-    ]
-    # FA reads blocks 2 and 3 (block 0 is null and skipped); the mamba
-    # boundary block reads the core-provided CoW block 7, not block_ids.
-    assert addrs == [
-        [_ADDR0 + 2 * 256],
-        [_ADDR0 + 3 * 256],
-        [_ADDR1 + 7 * 256],
-    ]
 
 
 @pytest.mark.parametrize("saved", [0, 16])
@@ -1352,9 +1252,7 @@ def test_partial_tail_offload_is_independent_of_worker_progress(saved):
     thread = _make_partial_tail_send_thread(store)
     thread._saved_offset["req-a"] = saved
 
-    assert thread._maybe_offload_boundary_states(
-        _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
-    )
+    _run_store_req(thread, _partial_tail_save([1, 2, 3]))
 
     keys = store.batch_is_exist.call_args.args[0]
     attention_keys = [key for key in keys if "@group:0" in key]
@@ -1375,9 +1273,15 @@ def test_partial_tail_offload_writes_each_local_store_shard(chunk_size):
     thread = _make_partial_tail_send_thread(store)
     thread.token_databases[0] = db
 
-    assert thread._maybe_offload_boundary_states(
-        _resolve_partial_tail(thread, _make_partial_tail_req([1]))
+    # One 16-token attention block, the tail ending at 12 inside it.
+    save = _handoff_save(
+        "req-a",
+        _hashes(b"a0", b"a1", b"a2"),
+        [(0, 1, 12), (1, 7, 12)],
+        block_sizes=[16, 16],
+        hash_block_size=4,
     )
+    _run_store_req(thread, save)
 
     keys, addrs, sizes, _ = store.batch_put_from_multi_buffers.call_args.args
     attention_puts = [
@@ -1401,26 +1305,11 @@ def test_partial_tail_offload_writes_each_local_store_shard(chunk_size):
 
 
 def test_store_sending_thread_skips_null_sparse_group_blocks():
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-    )
-
     store = MagicMock()
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.side_effect = (
         lambda keys, addrs, sizes, replicate_config: [256] * len(keys)
     )
-    full = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    sparse = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [
-            make_kv_cache_group(["full"], full),
-            make_kv_cache_group(["sparse"], sparse),
-        ],
-        scheduler_block_size=16,
-        hash_block_size=16,
-    )
-
     db_full = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0), chunk_size=16
     )
@@ -1431,19 +1320,14 @@ def test_store_sending_thread_skips_null_sparse_group_blocks():
         buffers=(1,),
     )
 
-    thread = _make_store_sending_thread(
-        store,
-        coord=coord,
-        token_databases=[db_full, db_sparse],
-    )
+    thread = _make_store_sending_thread(store, token_databases=[db_full, db_sparse])
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=48,
-            block_ids=([1, 2, 3], [NULL_BLOCK_ID, 4, NULL_BLOCK_ID]),
-            block_hashes=_hashes(b"a0", b"a1", b"a2"),
-            can_save=True,
+        _prefix_save(
+            "req-a",
+            _hashes(b"a0", b"a1", b"a2"),
+            ([1, 2, 3], [NULL_BLOCK_ID, 4, NULL_BLOCK_ID]),
+            num_tokens=48,
         ),
     )
 
@@ -1453,81 +1337,8 @@ def test_store_sending_thread_skips_null_sparse_group_blocks():
     assert [addr for key, addr in zip(keys, addrs) if "@group:1" in key] == [
         [_ADDR1 + 4 * 512]
     ]
-
-
-def test_partial_tail_offload_skips_cap_omitted_mamba_group():
-    """A Mamba group omitted by the handoff cap must not fall back to the
-    connector's positional block table."""
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-    )
-
-    store = MagicMock()
-    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
-    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
-
-    full_spec = AttentionSpec(
-        block_size=4, num_kv_heads=8, head_size=64, dtype=torch.float32
-    )
-    mamba_spec = mamba_layer(
-        block_size=16,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        enable_prefix_caching=True,
-    )
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [
-            make_kv_cache_group(["full"], full_spec),
-            make_kv_cache_group(["mamba-1"], mamba_spec),
-            make_kv_cache_group(["mamba-2"], mamba_spec),
-        ],
-        scheduler_block_size=16,
-        hash_block_size=4,
-    )
-
-    def make_db(group_id: int, block_size: int) -> ChunkedTokenDatabase:
-        return _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=group_id),
-            chunk_size=block_size,
-            hash_block_size=4,
-            buffers=(group_id,),
-        )
-
-    db_full = make_db(0, 4)
-    db_mamba_1 = make_db(1, 16)
-    db_mamba_2 = make_db(2, 16)
-    thread = _make_store_sending_thread(
-        store,
-        coord=coord,
-        token_databases=[db_full, db_mamba_1, db_mamba_2],
-    )
-
-    req = ReqMeta(
-        req_id="req-a",
-        token_len_chunk=0,
-        block_ids=([1, 2, 3], [5], [9]),
-        block_hashes=_hashes(b"a0", b"a1", b"a2"),
-        can_save=True,
-        # The scheduler accepted group 1 and omitted group 2 at boundary 12.
-        boundary_puts=[BoundaryPut(1, 7, 12)],
-        num_prompt_tokens=13,
-        completed_token_len=13,
-    )
-    assert thread._maybe_offload_boundary_states(_resolve_partial_tail(thread, req))
-
-    keys, addrs, _sizes, _replicate_config = (
-        store.batch_put_from_multi_buffers.call_args.args
-    )
-    puts = list(zip(keys, addrs, strict=True))
-    boundary_hash = BlockHash(b"a2")
-    assert (
-        db_mamba_1.store_layout.key_for(0, boundary_hash),
-        [_ADDR1 + 7 * 256],
-    ) in puts
-    assert (
-        db_mamba_2.store_layout.key_for(0, boundary_hash),
-        [_ADDR2 + 9 * 256],
-    ) not in puts
+    # The null blocks hold no KV, so the next job tries them again.
+    assert "req-a" not in thread._saved_offset
 
 
 def test_partial_tail_offload_replaces_stale_group_ids_after_filtering():
@@ -1542,9 +1353,7 @@ def test_partial_tail_offload_replaces_stale_group_ids_after_filtering():
         supports_group_ids=True,
     )
 
-    assert thread._maybe_offload_boundary_states(
-        _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
-    )
+    _run_store_req(thread, _partial_tail_save([1, 2, 3]))
 
     keys, _addrs, _sizes, config = store.batch_put_from_multi_buffers.call_args.args
     assert keys == [
@@ -1566,7 +1375,7 @@ def test_partial_tail_offload_honors_active_pressure_gate():
     thread._store_pressure_active = True
     thread._skip_store_requests.add("req-a")
 
-    _run_store_req(thread, _make_partial_tail_req([1, 2, 3]))
+    _run_store_req(thread, _partial_tail_save([1, 2, 3]))
 
     store.batch_is_exist.assert_not_called()
     store.batch_put_from_multi_buffers.assert_not_called()
@@ -1578,168 +1387,59 @@ def test_partial_tail_put_failure_activates_pressure_gate():
     store.batch_put_from_multi_buffers.return_value = [256, -200, 256, 256]
     thread = _make_partial_tail_send_thread(store)
 
-    _run_store_req(
-        thread, _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
-    )
+    _run_store_req(thread, _partial_tail_save([1, 2, 3]))
 
     assert thread._store_pressure_active is True
     assert thread._skip_store_requests == {"req-a"}
     assert thread._saved_offset.get("req-a", 0) == 0
 
-    _run_store_req(
-        thread, _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
-    )
+    _run_store_req(thread, _partial_tail_save([1, 2, 3]))
     assert store.batch_put_from_multi_buffers.call_count == 1
 
 
-def test_normal_save_excludes_mamba_group_and_null_blocks():
-    """The positional normal save must never cover mamba chunks (align-mode
-    block tables are not append-only) and must skip chunks whose block is the
-    reserved null block, for any group."""
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-    )
-
+def test_prefix_save_skips_null_blocks():
     store = MagicMock()
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
-
-    full_spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    mamba_spec = mamba_layer(
-        block_size=16,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        enable_prefix_caching=True,
-    )
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [
-            make_kv_cache_group(["L0"], full_spec),
-            make_kv_cache_group(["L1"], mamba_spec),
-        ],
-        scheduler_block_size=16,
-        hash_block_size=16,
-    )
-    db_full = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0), chunk_size=16
-    )
-    db_mamba = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
-        chunk_size=16,
-        buffers=(1,),
-    )
-    thread = _make_store_sending_thread(
-        store, coord=coord, token_databases=[db_full, db_mamba]
-    )
+    thread = _make_store_sending_thread(store)
 
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=64,
-            # FA has a null at chunk 1; the mamba table is align-mode shaped
-            # (interior nulls + one state block) and must not be read at all.
-            block_ids=([1, 0, 3, 4], [0, 0, 0, 9]),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
-            can_save=True,
-        ),
+        _prefix_save("r0", _hashes(b"a0", b"a1", b"a2", b"a3"), ([1, 0, 3, 4],)),
     )
 
     keys, addrs, _sizes, _ = store.batch_put_from_multi_buffers.call_args.args
-    assert all("@group:0@" in k for k in keys)
     assert [k.rsplit("@", 1)[-1] for k in keys] == ["6130", "6132", "6133"]
     assert addrs == [[_ADDR0 + 256], [_ADDR0 + 3 * 256], [_ADDR0 + 4 * 256]]
 
 
 def test_block_aligned_snapshot_offload_uses_provided_block():
     """A block-aligned hand-off (sparse-retention mamba checkpoint) uploads
-    exactly the core-pinned block under the boundary-end hash key; the
-    positional block table entry for that chunk must be ignored."""
+    exactly the core-pinned block under the boundary-end hash key."""
     store = MagicMock()
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
     thread = _make_partial_tail_send_thread(store)
 
     hs = [bytes([i + 1]) * 4 for i in range(8)]  # 8 hash units = 32 tokens
-    req = ReqMeta(
-        req_id="req-a",
-        token_len_chunk=0,
-        block_ids=([1, 2, 3], [5]),
-        block_hashes=hs,
-        can_save=True,
-        boundary_puts=[BoundaryPut(1, 7, 32)],
+    save = _handoff_save(
+        "req-a", hs, [(1, 7, 32)], block_sizes=[4, 16], hash_block_size=4
     )
-    assert thread._maybe_offload_boundary_states(_resolve_partial_tail(thread, req))
+    _run_store_req(thread, save)
 
     keys, addrs, _sizes, _ = store.batch_put_from_multi_buffers.call_args.args
-    # boundary 32 is block-aligned for the mamba group (block 16): one key,
-    # keyed by hs[32 // 4 - 1], read from the handed-off block 7 — not from
-    # block_ids[1] and with no FA gap coverage.
     assert keys == [thread.token_databases[1].store_layout.key_for(0, BlockHash(hs[7]))]
     assert addrs == [[_ADDR1 + 7 * 256]]
-
-
-@pytest.mark.parametrize("saved_tokens", [0, 32])
-def test_mixed_snapshot_and_sub_block_offloads(saved_tokens):
-    """A retention snapshot and the prompt-end sub-block CoW tail can arrive
-    in one hand-off; the sub-block path covers FA gap blocks but reads the
-    mamba boundary only from the CoW block, never positionally."""
-    store = MagicMock()
-    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
-    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
-    thread = _make_partial_tail_send_thread(store)
-    thread.coord.num_hash_lookahead_tokens = 1
-    thread._saved_offset["req-a"] = saved_tokens
-
-    hs = [bytes([i + 1]) * 4 for i in range(12)]
-    req = ReqMeta(
-        req_id="req-a",
-        token_len_chunk=0,
-        block_ids=(list(range(1, 14)), [0, 0, 0]),
-        block_hashes=hs,
-        can_save=True,
-        boundary_puts=[BoundaryPut(1, 9, 32), BoundaryPut(1, 7, 44)],
-        num_prompt_tokens=45,
-        completed_token_len=45,
-    )
-    assert thread._maybe_offload_boundary_states(_resolve_partial_tail(thread, req))
-
-    keys, addrs, _sizes, _ = store.batch_put_from_multi_buffers.call_args.args
-    db_full, db_mamba = thread.token_databases
-    checkpoint = 44
-    assert keys == [
-        # The tail reads only the LCM gap, even when normal saves lag.
-        *[
-            db_full.store_layout.key_for(0, BlockHash(hs[i]))
-            for i in range(8, checkpoint // 4)
-        ],
-        # Aligned snapshot: boundary 32 from the handed-off block 9.
-        db_mamba.store_layout.key_for(0, BlockHash(hs[7])),
-        # Mamba boundary block from the CoW hand-off (block 7).
-        db_mamba.store_layout.key_for(0, BlockHash(hs[10])),
-    ]
-    assert addrs == [
-        *[[_ADDR0 + (i + 1) * 256] for i in range(8, checkpoint // 4)],
-        [_ADDR1 + 9 * 256],
-        [_ADDR1 + 7 * 256],
-    ]
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])
 def test_partial_tail_with_smaller_mamba_blocks_writes_one_mamba_key(tp_rank):
     """Under DCP2 the attention block spans the LCM (16) and Mamba blocks are
-    half that. The prompt-completing save writes one attention block and one
-    Mamba key: the boundary state from the CoW block, never the interior
-    Mamba blocks."""
+    half that. The tail writes one attention block and one Mamba key, on the
+    rank whose stride phase owns the Mamba block."""
     store = MagicMock()
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
-    coord = SimpleNamespace(
-        enable_partial_hash_hits=True,
-        hash_block_size=4,
-        lcm_block_size=16,
-        mamba_group_ids={1},
-        num_hash_lookahead_tokens=0,
-    )
     db_full = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=16, hash_block_size=4
     )
@@ -1750,25 +1450,16 @@ def test_partial_tail_with_smaller_mamba_blocks_writes_one_mamba_key(tp_rank):
         buffers=(1,),
     )
     thread = _make_store_sending_thread(
-        store, coord=coord, token_databases=[db_full, db_mamba], tp_rank=tp_rank
+        store, token_databases=[db_full, db_mamba], tp_rank=tp_rank
     )
     # Mamba is replicated across two ranks, which split its keys by block.
     thread.group_put_steps = [1, 2]
 
     hs = [bytes([i + 1]) * 4 for i in range(11)]
-    req = ReqMeta(
-        req_id="req-a",
-        token_len_chunk=0,
-        block_ids=([1, 2, 3], list(range(20, 26))),
-        block_hashes=hs,
-        can_save=True,
-        boundary_puts=[BoundaryPut(1, 7, 44)],
-        num_prompt_tokens=45,
-        completed_token_len=45,
-        publish_partial_tail=True,
+    save = _handoff_save(
+        "req-a", hs, [(0, 3, 44), (1, 7, 44)], block_sizes=[16, 8], hash_block_size=4
     )
-    assert thread._maybe_offload_boundary_states(_resolve_partial_tail(thread, req))
-    assert req.boundary_puts == [(0, 3, 44), (1, 7, 44)]
+    _run_store_req(thread, save)
 
     keys, addrs, _sizes, _ = store.batch_put_from_multi_buffers.call_args.args
     # Mamba block cdiv(44, 8) - 1 = 5 belongs to put_step_rank 5 % 2 = 1,
@@ -1778,77 +1469,6 @@ def test_partial_tail_with_smaller_mamba_blocks_writes_one_mamba_key(tp_rank):
     )
     assert keys == [db_full.store_layout.key_for(0, BlockHash(hs[10])), *mamba_puts]
     assert addrs == [[_ADDR0 + 3 * 256], *([[_ADDR1 + 7 * 256]] * len(mamba_puts))]
-
-
-def test_shared_prefix_junction_handoff_writes_only_its_mamba_key():
-    """A junction hand-off (`--enable-mamba-shared-prefix-checkpoint`) below
-    the prompt checkpoint stores its Mamba state under the junction hash and
-    no attention tail."""
-    store = MagicMock()
-    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
-    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
-    coord = SimpleNamespace(
-        enable_partial_hash_hits=True,
-        hash_block_size=4,
-        lcm_block_size=16,
-        mamba_group_ids={1},
-        num_hash_lookahead_tokens=1,
-    )
-    db_full = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=4, hash_block_size=4
-    )
-    db_mamba = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
-        chunk_size=16,
-        hash_block_size=4,
-        buffers=(1,),
-    )
-    thread = _make_store_sending_thread(
-        store, coord=coord, token_databases=[db_full, db_mamba]
-    )
-
-    hs = [bytes([i + 1]) * 4 for i in range(18)]
-    # 75-token prompt (checkpoint 68), chunk cut at the junction 40.
-    req = ReqMeta(
-        req_id="req-b",
-        token_len_chunk=0,
-        block_ids=(list(range(1, 11)), [20, 21, 22]),
-        block_hashes=hs,
-        can_save=True,
-        boundary_puts=[BoundaryPut(1, 7, 40)],
-        num_prompt_tokens=75,
-        completed_token_len=40,
-    )
-    assert thread._maybe_offload_boundary_states(_resolve_partial_tail(thread, req))
-    assert req.boundary_puts == [(1, 7, 40)]
-
-    keys, addrs, _sizes, _ = store.batch_put_from_multi_buffers.call_args.args
-    assert keys == [db_mamba.store_layout.key_for(0, BlockHash(hs[9]))]
-    assert addrs == [[_ADDR1 + 7 * 256]]
-
-
-def test_snapshot_offload_skips_null_handoff_block():
-    """A hand-off the core could not materialize (null block) carries no
-    committed state; persisting it would poison the boundary key."""
-    store = MagicMock()
-    thread = _make_partial_tail_send_thread(store)
-
-    hs = [bytes([i + 1]) * 4 for i in range(8)]
-    assert thread._maybe_offload_boundary_states(
-        _resolve_partial_tail(
-            thread,
-            ReqMeta(
-                req_id="req-a",
-                token_len_chunk=0,
-                block_ids=([1, 2, 3], [5]),
-                block_hashes=hs,
-                can_save=True,
-                boundary_puts=[BoundaryPut(1, NULL_BLOCK_ID, 32)],
-            ),
-        )
-    )
-    store.batch_is_exist.assert_not_called()
-    store.batch_put_from_multi_buffers.assert_not_called()
 
 
 def test_worker_meta_is_absent_before_any_completed_job():
@@ -1868,12 +1488,11 @@ def test_store_sending_thread_delta_start_rank_saves_second_local_chunk():
     thread._saved_offset["req-a"] = 16
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=64,
-            block_ids=([1, 2, 3, 4],),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
-            can_save=True,
+        _prefix_save(
+            "req-a",
+            _hashes(b"a0", b"a1", b"a2", b"a3"),
+            ([1, 2, 3, 4],),
+            num_tokens=64,
         ),
     )
 
@@ -1887,17 +1506,12 @@ def test_store_sending_thread_delta_start_rank_saves_second_local_chunk():
 
 @pytest.mark.parametrize("chunk_size", [8, 16])
 def test_store_sending_thread_delta_saves_only_new_masked_chunks(chunk_size):
+    """A job holds the masked group's reachable blocks only; the rank saves
+    those past its saved prefix."""
     store = MagicMock()
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.side_effect = (
         lambda keys, addrs, sizes, replicate_config: [256] * len(keys)
-    )
-    coord = MagicMock(lcm_block_size=16)
-    coord.store_mask.side_effect = (
-        lambda token_len, start_token, num_prompt_tokens=None: (
-            None,
-            [True, False, True, False][start_token // 16 : token_len // 16],
-        )
     )
     spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=2, dtype=torch.float16
@@ -1921,25 +1535,20 @@ def test_store_sending_thread_delta_saves_only_new_masked_chunks(chunk_size):
             ChunkedTokenDatabase(metadata, chunk_size, store_layout=layout)
         )
 
-    thread = _make_store_sending_thread(
-        store,
-        coord=coord,
-        token_databases=databases,
-    )
+    thread = _make_store_sending_thread(store, token_databases=databases)
 
     thread._saved_offset["req-a"] = 32
-    _run_store_req(
-        thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=64,
-            block_ids=([0, 1, 2, 3], [0, 1, 2, 3]),
-            block_hashes=[BlockHash(f"a{i}".encode()) for i in range(64 // chunk_size)],
-            can_save=True,
-            num_prompt_tokens=33,
-            prefill_end_tokens=64,
-        ),
+    job_keys = KVKeys(
+        (0, 1),
+        (16, 16),
+        ([16, 32, 48, 64], [16, 48]),
+        [BlockHash(f"a{i}".encode()) for i in range(64 // chunk_size)],
+        chunk_size,
     )
+    save = SaveJob(
+        StoreSaveJob(1, "req-a", job_keys, [0, 1, 2, 3, 0, 2], range(32, 64))
+    )
+    _run_store_req(thread, save)
 
     keys = store.batch_is_exist.call_args.args[0]
     full_hashes = [k.rsplit("@", 1)[-1] for k in keys if "@group:0" in k]
@@ -1951,45 +1560,12 @@ def test_store_sending_thread_delta_saves_only_new_masked_chunks(chunk_size):
     assert masked_hashes == [
         f"a{i}".encode().hex() for i in range(32 // chunk_size, 48 // chunk_size)
     ]
-    coord.store_mask.assert_called_once_with(64, 32, num_prompt_tokens=64)
-
-
-def test_decode_save_marks_completed_interval_as_replay_boundary():
-    store = MagicMock()
-    store.batch_is_exist.return_value = []
-    coord = MagicMock(lcm_block_size=16)
-    coord.store_mask.return_value = (None,)
-    thread = _make_store_sending_thread(store, coord=coord, kv_role="kv_consumer")
-    thread._saved_offset["req-a"] = 32
-
-    _run_store_req(
-        thread,
-        ReqMeta(
-            req_id="req-a",
-            token_len_chunk=64,
-            block_ids=([0, 1, 2, 3],),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
-            can_save=True,
-            num_prompt_tokens=48,
-            prefill_end_tokens=48,
-        ),
-    )
-
-    coord.store_mask.assert_called_once_with(64, 32, num_prompt_tokens=65)
 
 
 def test_store_sending_thread_prepares_missing_chunks_once_per_group():
     store = MagicMock()
     store.batch_is_exist.return_value = [0, 1, 0, 1, 0, 0]
     store.batch_put_from_multi_buffers.return_value = [256, 256, 512, 512]
-    coord = SimpleNamespace(
-        lcm_block_size=16,
-        store_mask=lambda token_len, start_token, num_prompt_tokens=None: (
-            None,
-            None,
-        ),
-    )
-
     db0 = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0), chunk_size=16
     )
@@ -2009,19 +1585,14 @@ def test_store_sending_thread_prepares_missing_chunks_once_per_group():
             db1.store_layout, "prepare_values", wraps=db1.store_layout.prepare_values
         ) as prepare1,
     ):
-        thread = _make_store_sending_thread(
-            store,
-            coord=coord,
-            token_databases=[db0, db1],
-        )
+        thread = _make_store_sending_thread(store, token_databases=[db0, db1])
         _run_store_req(
             thread,
-            ReqMeta(
-                req_id="req-a",
-                token_len_chunk=48,
-                block_ids=([1, 2, 3], [3, 2, 1]),
-                block_hashes=_hashes(b"a0", b"a1", b"a2"),
-                can_save=True,
+            _prefix_save(
+                "req-a",
+                _hashes(b"a0", b"a1", b"a2"),
+                ([1, 2, 3], [3, 2, 1]),
+                num_tokens=48,
             ),
         )
 
@@ -2079,7 +1650,7 @@ def test_store_sending_thread_reports_job_when_store_raises(failing_call):
     with contextlib.suppress(RuntimeError):
         _run_store_req(thread, req)
 
-    assert thread.take_completed_saves() == {req.store_job_id: 1}
+    assert thread.take_completed_saves() == {req.job.job_id: 1}
 
 
 @pytest.mark.parametrize("boundary_save", [False, True])
@@ -2094,15 +1665,22 @@ def test_failed_existence_check_skips_put_and_completes_save(
     store.batch_is_exist.return_value = results
     stats = MooncakeStoreConnectorStats()
     thread = _make_store_sending_thread(store, record_operation=stats.record_operation)
-    req = _make_store_req("failed-exists", [b"a0", b"a1"])
-    if boundary_save:
-        req.token_len_chunk = 0
-        req.boundary_puts = [BoundaryPut(0, 1, 16), BoundaryPut(0, 2, 32)]
+    req = (
+        _handoff_save(
+            "failed-exists",
+            _hashes(b"a0", b"a1"),
+            [(0, 1, 16), (0, 2, 32)],
+            block_sizes=[16],
+            hash_block_size=16,
+        )
+        if boundary_save
+        else _make_store_req("failed-exists", [b"a0", b"a1"])
+    )
 
     _run_store_req(thread, req)
 
     assert store.batch_put_from_multi_buffers.call_count == 0
-    assert thread.take_completed_saves() == {req.store_job_id: 1}
+    assert thread.take_completed_saves() == {req.job.job_id: 1}
     assert stats.reduce()["save_exists_failed_keys"] == sum(r < 0 for r in results)
     assert stats.data["save_exists"][0]["status"] == status
 
@@ -2119,10 +1697,10 @@ def test_failed_put_still_completes_save(results: list[int]) -> None:
     _run_store_req(thread, req)
 
     assert store.batch_put_from_multi_buffers.call_count == 1
-    assert thread.take_completed_saves() == {req.store_job_id: 1}
+    assert thread.take_completed_saves() == {req.job.job_id: 1}
     assert stats.reduce()["save_put_failed_keys"] == 2
     assert stats.data["save_put"][0]["status"] != "ok"
-    assert thread._saved_offset.get(req.req_id, 0) == 0
+    assert thread._saved_offset.get(req.job.request_id, 0) == 0
 
 
 def test_store_sending_thread_reports_job_when_the_preamble_raises():
@@ -2130,12 +1708,12 @@ def test_store_sending_thread_reports_job_when_the_preamble_raises():
     # every dequeue leaves through the same exit.
     thread = _make_store_sending_thread(MagicMock())
     req = _make_store_req("req-a", [b"a0", b"a1"])
-    req.token_len_chunk = None
+    req.job.keys = None  # type: ignore[assignment]
 
-    with contextlib.suppress(TypeError):
+    with contextlib.suppress(AttributeError):
         _run_store_req(thread, req)
 
-    assert thread.take_completed_saves() == {req.store_job_id: 1}
+    assert thread.take_completed_saves() == {req.job.job_id: 1}
     assert isinstance(thread.request_queue, _TestRequestQueue)
     thread.request_queue.task_done_mock.assert_called_once()
 
@@ -2145,13 +1723,11 @@ def test_stale_store_job_cannot_touch_a_reused_request_id():
     # the retired generation carries a req_id that now belongs to a live one.
     thread = _make_store_sending_thread(MagicMock())
     stale = _make_store_req("req-a", [b"a0", b"a1"])
-    stale.store_job_id = 1
     thread.add_request(stale)
     thread._record_saved_offset(stale, 32)
     thread.delete_finished_stored_request("req-a")
 
     live = _make_store_req("req-a", [b"a0", b"a1"])
-    live.store_job_id = 2
     thread.add_request(live)
     thread._retry_token_ids["req-a"] = (32, list(range(32, 64)))
 
@@ -2173,12 +1749,10 @@ def test_wait_for_save_retires_preempted_attempt_before_queueing():
     w = _make_bare_worker()
     w.kv_send_thread = _make_store_sending_thread(MagicMock())
     stale = _make_store_req("req-a", [b"a0", b"a1"])
-    stale.store_job_id = 1
     w.kv_send_thread.add_request(stale)
     live = _make_store_req("req-a", [b"a0", b"a1"])
-    live.store_job_id = 2
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata({"req-a"})
-    meta.add_request(live)
+    meta.saves.append(live)
 
     with patch.object(torch.cuda, "Event"):
         w.wait_for_save(meta)
@@ -2194,7 +1768,7 @@ def test_polls_keep_requests_whose_saves_are_not_queued_yet():
     w.kv_recv_threads = []
     req = _make_store_req("req-a", [b"a0", b"a1"])
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set())
-    meta.add_request(req)
+    meta.saves.append(req)
     w.kv_send_thread.stored_requests["req-a"] = set()
     w.get_transfer_results({"req-a"}, meta)
     assert w.finished_store_req == {"req-a"}
@@ -2502,21 +2076,10 @@ def test_store_sending_thread_multiple_segments_share_logical_group_id():
 
 
 def test_store_sending_thread_group_ids_share_across_kv_cache_groups():
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
     store = MagicMock()
     store.batch_is_exist.return_value = [0, 0, 0, 0]
     store.batch_put_from_multi_buffers.return_value = [256, 256, 256, 256]
     replicate_config = SimpleNamespace(group_ids=None)
-    spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [
-            make_kv_cache_group(["layer0"], spec),
-            make_kv_cache_group(["layer1"], spec),
-        ],
-        scheduler_block_size=16,
-        hash_block_size=16,
-    )
     token_databases = []
     for group_id, buffer in enumerate([0, 2]):
         db = _rank_local_db(
@@ -2527,7 +2090,6 @@ def test_store_sending_thread_group_ids_share_across_kv_cache_groups():
         token_databases.append(db)
     thread = _make_store_sending_thread(
         store,
-        coord=coord,
         token_databases=token_databases,
         replicate_config=replicate_config,
         enable_group_semantics=True,
@@ -3003,7 +2565,6 @@ def test_requester_worker_init_uses_positional_setup(tmp_path, monkeypatch):
         "mlx5_0",
         "10.0.0.7:50051",
     )
-    assert w.coord.retention_interval == 0
 
 
 def _p2p_store_config(**overrides: object) -> dict[str, object]:
@@ -4243,35 +3804,10 @@ def test_requester_worker_group_semantics_string_true_enables(
 # ---------------------------------------------------------------------------
 
 
-def test_store_sending_thread_clamps_token_len_to_lcm():
-    """Partial chunks past the last lcm boundary aren't stored — cache hits
-    are always lcm-aligned (mirrors HybridKVCacheCoordinator)."""
-    store = MagicMock()
-    store.batch_is_exist.return_value = [0, 0]
-    store.batch_put_from_multi_buffers.return_value = [256, 256]
-    # Default coord: single full-attn block_size=16, lcm=16.
-    # token_len_chunk=33 clamps to 32 → 2 chunks (not 3 with a partial 1-token chunk).
-    thread = _make_store_sending_thread(store)
-
-    _run_store_req(
-        thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=33,
-            block_ids=([1, 2, 3],),
-            block_hashes=_hashes(b"a0", b"a1", b"a2"),
-            can_save=True,
-        ),
-    )
-
-    keys = store.batch_put_from_multi_buffers.call_args.args[0]
-    assert len(keys) == 2
-
-
 @pytest.mark.parametrize("failure", ["partial", "exception"])
-def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
-    failure, monkeypatch
-):
+def test_store_sending_thread_retries_a_failed_prefix_with_the_next_job(failure):
+    """A rank that fails part of a prefix job saves it with the request's next
+    prefix job, which holds the whole prefix, and replays its events."""
     store = MagicMock()
     full = AttentionSpec(
         block_size=8,
@@ -4279,21 +3815,6 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
         head_size=2,
         dtype=torch.float16,
     )
-    mamba = mamba_layer(
-        block_size=8,
-        shapes=((1, 1),),
-        dtypes=(torch.float32,),
-        enable_prefix_caching=True,
-    )
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [
-            make_kv_cache_group(["full"], full),
-            make_kv_cache_group(["mamba"], mamba),
-        ],
-        scheduler_block_size=8,
-        hash_block_size=4,
-    )
-
     metadata = KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0)
     layout = HeadMajorStoreLayout(
         metadata,
@@ -4308,28 +3829,16 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
     tensor = torch.empty((3, 1, 8, 4), dtype=torch.float16)
     layout.register_kv_caches([tensor], num_blocks=3)
     full_db = ChunkedTokenDatabase(metadata, chunk_size=4, store_layout=layout)
-    mamba_db = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
-        chunk_size=8,
-        hash_block_size=4,
-        buffers=(1,),
-    )
-
     thread = _make_store_sending_thread(
-        store,
-        coord=coord,
-        token_databases=[full_db, mamba_db],
-        block_size=8,
-        enable_kv_event=True,
+        store, token_databases=[full_db], block_size=8, enable_kv_event=True
     )
-    monkeypatch.setattr(thread, "update_kv_event", MagicMock())
-    assert isinstance(thread.update_kv_event, MagicMock)
+    thread.update_kv_event = MagicMock()  # type: ignore[method-assign]
     thread._saved_offset["r0"] = 8
     stored_keys: set[str] = set()
     fail_put = True
 
     def put(keys, addrs, sizes, replicate_config):
-        if fail_put and "@group:0" in keys[0]:
+        if fail_put:
             if failure == "exception":
                 raise RuntimeError("Store temporarily unavailable")
             stored_keys.update(keys[:-1])
@@ -4343,39 +3852,19 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
     store.batch_put_from_multi_buffers.side_effect = put
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=12,
-            block_ids=([1, 2, 3], [4, 5, 6]),
-            block_hashes=_hashes(b"a0", b"a1", b"a2"),
-            can_save=True,
-            token_ids=[8, 9, 10, 11],
-            token_ids_start=8,
-        ),
-    )
-
-    store.batch_is_exist.assert_not_called()
-    store.batch_put_from_multi_buffers.assert_not_called()
-    thread.update_kv_event.assert_not_called()
-    assert thread._saved_offset["r0"] == 8
-    _run_store_req(
-        thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=16,
-            block_ids=([1, 2, 3], [4, 5, 6]),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
-            can_save=True,
+        _prefix_save(
+            "r0",
+            _hashes(b"a0", b"a1", b"a2", b"a3"),
+            ([1, 2],),
+            start=8,
+            block_size=8,
+            hash_block_size=4,
             token_ids=list(range(8, 16)),
-            token_ids_start=8,
-            boundary_puts=[BoundaryPut(1, 5, 16)],
         ),
     )
 
     keys = store.batch_put_from_multi_buffers.call_args.args[0]
     assert len(keys) == 2
-    assert all("@group:0" in key for key in keys)
-    assert any("@group:1" in key for key in stored_keys)
     assert thread._saved_offset["r0"] == 8
     assert thread._retry_token_ids["r0"] == (8, list(range(8, 16)))
     if failure == "partial":
@@ -4389,21 +3878,19 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
     thread.update_kv_event.reset_mock()
     _run_store_req(
         thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=24,
-            block_ids=([1, 2, 3], [4, 5, 6]),
-            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3", b"a4", b"a5"),
-            can_save=True,
+        _prefix_save(
+            "r0",
+            _hashes(b"a0", b"a1", b"a2", b"a3", b"a4", b"a5"),
+            ([1, 2, 3],),
+            start=16,
+            block_size=8,
+            hash_block_size=4,
             token_ids=list(range(16, 24)),
-            token_ids_start=16,
-            boundary_puts=[BoundaryPut(1, 6, 24)],
         ),
     )
     keys = store.batch_put_from_multi_buffers.call_args.args[0]
     retry_start = 12 if failure == "partial" else 8
     assert len(keys) == (24 - retry_start) // 4
-    assert all("@group:0" in key for key in keys)
     assert thread._saved_offset["r0"] == 24
     assert "r0" not in thread._retry_token_ids
     events = thread.update_kv_event.call_args.args[0]
@@ -4412,17 +3899,14 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
     ]
 
 
-@pytest.mark.parametrize("block_ids", [[1], [1, NULL_BLOCK_ID]])
 @pytest.mark.parametrize("first_exists", [0, 1])
-def test_store_sending_thread_missing_source_keeps_checkpoint(block_ids, first_exists):
+def test_store_sending_thread_missing_source_keeps_checkpoint(first_exists):
     store = MagicMock()
     store.batch_is_exist.return_value = [first_exists]
     store.batch_put_from_multi_buffers.return_value = [256]
     thread = _make_store_sending_thread(store)
 
-    req = _make_store_req("req-a", [b"a0", b"a1"])
-    req.block_ids = (block_ids,)
-    _run_store_req(thread, req)
+    _run_store_req(thread, _prefix_save("req-a", [b"a0", b"a1"], ([1, NULL_BLOCK_ID],)))
     assert thread._saved_offset.get("req-a", 0) == 0
 
     store.batch_is_exist.return_value = [1, 0]
@@ -4435,80 +3919,9 @@ def test_store_sending_thread_missing_source_keeps_checkpoint(block_ids, first_e
     assert thread._saved_offset["req-a"] == 32
 
 
-def test_store_sending_thread_skips_when_token_len_below_lcm():
-    """Requests shorter than lcm_block_size cannot produce any aligned chunk,
-    so neither the existence check nor the put should be issued."""
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
-    store = MagicMock()
-    # lcm=64 via single full-attn block_size=64.
-    spec = AttentionSpec(block_size=64, num_kv_heads=8, head_size=64, dtype=None)
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [make_kv_cache_group(["L"], spec)],
-        scheduler_block_size=64,
-        hash_block_size=64,
-    )
-    db = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0),
-        chunk_size=64,
-        hash_block_size=64,
-        block_len=1024,
-    )
-    thread = _make_store_sending_thread(
-        store, coord=coord, token_databases=[db], block_size=64
-    )
-
-    _run_store_req(
-        thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=32,
-            block_ids=([1, 2],),
-            block_hashes=_hashes(b"a0", b"a1"),
-            can_save=True,
-        ),
-    )
-
-    store.batch_is_exist.assert_not_called()
-    store.batch_put_from_multi_buffers.assert_not_called()
-
-
-def test_store_sending_thread_only_stores_swa_blocks_in_window():
-    """For SWA groups, only blocks within `sliding_window` of an
-    lcm-aligned boundary are stored — a block outside every such window
-    can never participate in any future hit (mirrors recv-side masking).
-
-    Setup: full-attn (block_size=32) + SWA (block_size=8, sliding_window=8)
-    → lcm=32. With token_len=64 there are two LCM boundaries (32, 64);
-    the SWA group should store exactly one block per boundary: the block
-    ending at 32 and the block ending at 64.
-    """
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-    )
-
-    store = MagicMock()
-    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
-
-    def successful_put(keys, addrs, sizes, *_args):
-        return [256] * len(keys)
-
-    store.batch_put_from_multi_buffers.side_effect = successful_put
-
-    full_spec = AttentionSpec(block_size=32, num_kv_heads=8, head_size=64, dtype=None)
-    swa_spec = sliding_window_layer(
-        block_size=8,
-        num_kv_heads=8,
-        head_size=64,
-        dtype=None,
-        sliding_window=8,
-    )
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [make_kv_cache_group(["L0"], full_spec), make_kv_cache_group(["L1"], swa_spec)],
-        scheduler_block_size=32,
-        hash_block_size=8,
-    )
-
+def _full_and_window_databases() -> list[ChunkedTokenDatabase]:
+    """Databases of a 32-token full-attention group and an 8-token window
+    group."""
     db_full = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0),
         chunk_size=32,
@@ -4522,96 +3935,33 @@ def test_store_sending_thread_only_stores_swa_blocks_in_window():
         block_len=128,
         buffers=(1,),
     )
+    return [db_full, db_swa]
 
-    thread = _make_store_sending_thread(
-        store,
-        coord=coord,
-        token_databases=[db_full, db_swa],
-        block_size=32,
+
+def _full_and_window_save(hs: list[bytes], num_tokens: int, **kwargs) -> SaveJob:
+    """A prefix job of the window group's blocks before each 32-token end."""
+    ends = list(range(32, num_tokens + 1, 32))
+    keys = KVKeys((0, 1), (32, 8), (ends, ends), hs, 8)
+    block_ids = [end // 32 for end in ends] + [end // 8 for end in ends]
+    return SaveJob(
+        StoreSaveJob(next(_TEST_SAVE_SEQ), "r0", keys, block_ids, range(0, num_tokens)),
+        **kwargs,
     )
-
-    hs = [bytes([i + 1]) * 4 for i in range(8)]
-    _run_store_req(
-        thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=64,
-            block_ids=([1, 2], list(range(1, 9))),
-            block_hashes=hs,
-            can_save=True,
-        ),
-    )
-
-    keys = store.batch_put_from_multi_buffers.call_args.args[0]
-    full_keys = [k for k in keys if "@group:0" in k]
-    swa_keys = [k for k in keys if "@group:1" in k]
-    # Full-attn: 2 blocks (chunks ending at 32 and 64).
-    assert len(full_keys) == 2
-    # SWA: only the two blocks ending at lcm boundaries (32 and 64), i.e.
-    # blocks covering tokens [24,32) and [56,64) — hashes hs[3] and hs[7].
-    assert len(swa_keys) == 2
-    swa_hashes = {k.rsplit("@", 1)[-1] for k in swa_keys}
-    assert swa_hashes == {hs[3].hex(), hs[7].hex()}
 
 
 def test_store_sending_thread_delta_saves_only_new_swa_boundary_chunks():
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-    )
-
     store = MagicMock()
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.side_effect = (
         lambda keys, addrs, sizes, replicate_config: [256] * len(keys)
     )
-
-    full_spec = AttentionSpec(block_size=32, num_kv_heads=8, head_size=64, dtype=None)
-    swa_spec = sliding_window_layer(
-        block_size=8,
-        num_kv_heads=8,
-        head_size=64,
-        dtype=None,
-        sliding_window=8,
-    )
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [make_kv_cache_group(["L0"], full_spec), make_kv_cache_group(["L1"], swa_spec)],
-        scheduler_block_size=32,
-        hash_block_size=8,
-    )
-
-    db_full = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0),
-        chunk_size=32,
-        hash_block_size=8,
-        block_len=512,
-    )
-    db_swa = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
-        chunk_size=8,
-        hash_block_size=8,
-        block_len=128,
-        buffers=(1,),
-    )
-
     thread = _make_store_sending_thread(
-        store,
-        coord=coord,
-        token_databases=[db_full, db_swa],
-        block_size=32,
+        store, token_databases=_full_and_window_databases(), block_size=32
     )
 
     hs = [bytes([i + 1]) * 4 for i in range(8)]
     thread._saved_offset["r0"] = 32
-    _run_store_req(
-        thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=64,
-            block_ids=([1, 2], list(range(1, 9))),
-            block_hashes=hs,
-            can_save=True,
-        ),
-    )
+    _run_store_req(thread, _full_and_window_save(hs, 64))
 
     keys = store.batch_put_from_multi_buffers.call_args.args[0]
     full_hashes = [k.rsplit("@", 1)[-1] for k in keys if "@group:0" in k]
@@ -4621,63 +3971,16 @@ def test_store_sending_thread_delta_saves_only_new_swa_boundary_chunks():
 
 
 def test_store_sending_thread_kv_events_use_group_chunk_metadata():
-    from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-    )
-
     store = MagicMock()
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.return_value = [256, 256]
-
-    full_spec = AttentionSpec(block_size=32, num_kv_heads=8, head_size=64, dtype=None)
-    swa_spec = sliding_window_layer(
-        block_size=8,
-        num_kv_heads=8,
-        head_size=64,
-        dtype=None,
-        sliding_window=8,
-    )
-    coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        [make_kv_cache_group(["L0"], full_spec), make_kv_cache_group(["L1"], swa_spec)],
-        scheduler_block_size=32,
-        hash_block_size=8,
-    )
-
-    db_full = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0),
-        chunk_size=32,
-        hash_block_size=8,
-        block_len=512,
-    )
-    db_swa = _rank_local_db(
-        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=1),
-        chunk_size=8,
-        hash_block_size=8,
-        block_len=128,
-        buffers=(1,),
-    )
-
     thread = _make_store_sending_thread(
-        store,
-        coord=coord,
-        token_databases=[db_full, db_swa],
-        block_size=32,
+        store, token_databases=_full_and_window_databases(), block_size=32
     )
     thread.enable_kv_event = True
 
     hs = [bytes([i + 1]) * 4 for i in range(4)]
-    _run_store_req(
-        thread,
-        ReqMeta(
-            req_id="r0",
-            token_len_chunk=32,
-            block_ids=([1], list(range(1, 5))),
-            block_hashes=hs,
-            can_save=True,
-            token_ids=list(range(32)),
-        ),
-    )
+    _run_store_req(thread, _full_and_window_save(hs, 32, token_ids=list(range(32))))
 
     full_event, swa_event = thread.get_kv_events()
     assert full_event.group_idx == 0
@@ -4693,16 +3996,14 @@ def test_store_sending_thread_kv_events_use_group_chunk_metadata():
     assert swa_event.block_hashes == [maybe_convert_block_hash(BlockHash(hs[3]))]
 
 
-def _make_event_store_req(token_len: int, token_ids_start: int = 0) -> ReqMeta:
+def _make_event_store_req(token_len: int, token_ids_start: int = 0) -> SaveJob:
     num_blocks = token_len // 16
-    return ReqMeta(
-        req_id="r0",
-        token_len_chunk=token_len,
-        block_ids=(list(range(1, num_blocks + 1)),),
-        block_hashes=[BlockHash(f"a{i}".encode()) for i in range(num_blocks)],
-        can_save=True,
+    return _prefix_save(
+        "r0",
+        [BlockHash(f"a{i}".encode()) for i in range(num_blocks)],
+        (list(range(1, num_blocks + 1)),),
+        start=token_ids_start,
         token_ids=list(range(token_ids_start, token_len)),
-        token_ids_start=token_ids_start,
     )
 
 
@@ -4885,9 +4186,7 @@ def _make_bare_worker(
     worker.num_kv_head = 1
     worker.pp_size = 1
     worker.pp_rank = 0
-    # Minimal single-full-attention-group config so the coordinator-based
-    # lookup path works (the connector no longer carries a legacy single-group
-    # path; everything flows through the coordinator).
+    # Minimal single-full-attention-group config for the lookup path.
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
         KVCacheConfig,
@@ -4921,11 +4220,6 @@ def _make_bare_worker(
     worker.pcp_size = 1
     worker.dcp_size = 1
     worker.hash_block_size = block_size
-    worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        worker._kv_cache_groups,
-        scheduler_block_size=block_size,
-        hash_block_size=block_size,
-    )
     # Pre-build a single-group token_dbs so lookup-only tests don't have to
     # call register_kv_caches.
     _rebuild_token_dbs(worker)
@@ -4937,10 +4231,6 @@ def _make_bare_worker(
 def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
     prefix_match_unit, dcp_world_size, mamba_block_size
 ):
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
-        MooncakeStoreScheduler,
-    )
-
     groups = [
         make_kv_cache_group(
             ["full"],
@@ -4981,14 +4271,7 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
         # The hit alignment the engine core resolves for this config.
         cache_hit_alignment_tokens=prefix_match_unit or 16,
     )
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
-        "scheduler.LookupKeyClient"
-    ):
-        scheduler = MooncakeStoreScheduler(config, kv_cache_config)
-    assert scheduler.enable_partial_hash_hits
     hash_block_size = prefix_match_unit or 16
-    assert scheduler._hash_block_size == hash_block_size
 
     hashes = [BlockHash(bytes([i]) * 16) for i in range(512 // hash_block_size)]
     request = Request(
@@ -5005,63 +4288,6 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
         512 - hash_block_size,
         True,
     )
-
-
-@pytest.mark.parametrize("alignment, expected", [(8, True), (32, False), (None, False)])
-def test_scheduler_follows_core_hit_alignment(alignment, expected):
-    """The store takes partial hits from core's resolved alignment, not from its
-    own groups: these Mamba specs alone would allow them, but core may still
-    keep hits on the block (e.g. for a sliding-window group it never sees)."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (
-        MooncakeStoreScheduler,
-    )
-
-    groups = [
-        make_kv_cache_group(
-            ["full"],
-            AttentionSpec(
-                block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float32
-            ),
-        ),
-        make_kv_cache_group(
-            ["mamba"],
-            mamba_layer(
-                block_size=32,
-                shapes=(1, 1),
-                dtypes=(torch.float32,),
-                enable_prefix_caching=True,
-            ),
-        ),
-    ]
-    config = SimpleNamespace(
-        num_hash_lookahead_tokens=0,
-        speculative_config=None,
-        kv_transfer_config=SimpleNamespace(
-            kv_role="kv_both", kv_connector_extra_config={}
-        ),
-        kv_events_config=None,
-        cache_config=SimpleNamespace(
-            block_size=32, enable_prefix_caching=True, prefix_match_unit=8
-        ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
-    )
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
-        "scheduler.LookupKeyClient"
-    ):
-        scheduler = MooncakeStoreScheduler(
-            config,
-            KVCacheConfig(
-                num_blocks=128,
-                kv_cache_tensors=[],
-                kv_cache_groups=groups,
-                cache_hit_alignment_tokens=alignment,
-            ),
-        )
-
-    assert scheduler.enable_partial_hash_hits is expected
-    assert scheduler._store_coord is not None
-    assert scheduler._store_coord.enable_partial_hash_hits is expected
 
 
 def test_lookup_key_prefixes_cover_dcp_rank_namespaces():
@@ -5351,11 +4577,6 @@ def test_presence_requires_every_mamba_shard():
         make_kv_cache_group(["l0"], fa),
         make_kv_cache_group(["l1"], mamba),
     ]
-    worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        worker._kv_cache_groups,
-        scheduler_block_size=16,
-        hash_block_size=16,
-    )
     _rebuild_token_dbs(worker)
 
     keys = KVKeys((0, 1), (16, 16), ([16, 32], [32]), _hashes(b"h0", b"h1"), 16)
@@ -5458,12 +4679,6 @@ def test_presence_keys_a_sub_block_tail_by_its_end_hash():
         make_kv_cache_group(["mamba"], mamba),
     ]
     worker.hash_block_size = 4
-    worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
-        worker._kv_cache_groups,
-        scheduler_block_size=16,
-        hash_block_size=4,
-        enable_partial_hash_hits=True,
-    )
     _rebuild_token_dbs(worker)
     hashes = _hashes(b"h0", b"h1", b"h2")
     worker.store.batch_is_exist.side_effect = lambda names: [
@@ -5532,9 +4747,8 @@ def test_putting_consumer_queues_decode_save():
     send_thread = MagicMock()
     w.kv_send_thread = send_thread
     req = _make_store_req("decode-req", [b"h0", b"h1"])
-    req.store_job_id = 1
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set())
-    meta.add_request(req)
+    meta.saves.append(req)
 
     with patch.object(torch.cuda, "Event") as event_cls:
         event = event_cls.return_value

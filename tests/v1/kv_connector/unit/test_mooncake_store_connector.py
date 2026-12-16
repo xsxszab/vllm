@@ -4,8 +4,6 @@
 import threading
 import time
 from dataclasses import replace
-from types import SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKeys,
     LookupResult,
+    StoreSaveJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -41,7 +40,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     MooncakeStoreConnectorMetadata,
-    MooncakeStoreWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store import (
     MooncakeKVStore,
@@ -51,7 +49,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import 
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.utils.hashing import sha256
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -60,8 +57,6 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
 )
 from vllm.v1.core.sched.output import (
-    KVConnectorBlockState,
-    NewRequestData,
     SchedulerOutput,
 )
 from vllm.v1.kv_cache_interface import (
@@ -71,7 +66,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import Request
 
 from .utils import (
     as_single_stage,
@@ -293,7 +288,7 @@ def test_capacity_only_scheduler_allows_mamba_without_prefix_caching(
 
     mock_client.return_value.lookup.assert_not_called()
     assert isinstance(meta, MooncakeStoreConnectorMetadata)
-    assert meta.requests == []
+    assert meta.saves == []
 
 
 def _make_block_stored(
@@ -334,13 +329,6 @@ def test_scheduler_role_initializes_store_scheduler_only():
     mock_worker.assert_not_called()
     assert connector.connector_scheduler is mock_scheduler.return_value
     assert connector.connector_worker is None
-    kv_cache_manager = MagicMock()
-
-    connector.bind_kv_cache_manager(kv_cache_manager)
-    assert isinstance(mock_scheduler.return_value, MagicMock)
-    mock_scheduler.return_value.bind_kv_cache_manager.assert_called_once_with(
-        kv_cache_manager
-    )
 
 
 def test_scheduler_reports_mooncake_cache_source():
@@ -665,10 +653,6 @@ def test_update_connector_output_and_take_events():
     connector.update_connector_output(output)
 
     assert connector._kv_cache_events is kv_events
-    assert isinstance(connector.connector_scheduler, MagicMock)
-    connector.connector_scheduler.update_connector_output.assert_called_once_with(
-        output
-    )
     assert list(connector.take_events()) == [event]
     assert connector._kv_cache_events is None
 
@@ -676,6 +660,7 @@ def test_update_connector_output_and_take_events():
 def test_store_events_persist_across_polls():
     connector = object.__new__(mooncake_store_connector.MooncakeStoreConnector)
     connector.connector_scheduler = MagicMock()
+    connector._kv_store = None
     connector._kv_cache_events = None
     complete = _make_block_stored(b"complete", group_idx=0)
     pending = _make_block_stored(b"pending", group_idx=0)
@@ -1316,6 +1301,21 @@ def _sent_mode_and_keys(sock: MagicMock) -> tuple[bytes, list[list[int]]]:
     return frames[1], _sent_keys(frames)
 
 
+def test_store_finishes_a_save_once_every_rank_reports_it():
+    store, _, _ = _lookup_store()
+    store._num_workers = 2
+    request = Request("r1", list(range(32)), SamplingParams(max_tokens=1), None)
+    keys = KVKeys((0,), (16,), ([16, 32],), [b"h0", b"h1"], 16)
+    for job_id in (1, 2):
+        store.save(request, StoreSaveJob(job_id, "r1", keys, [1, 2], range(0, 32)))
+    assert [save.job.job_id for save in store.take_saves()] == [1, 2]
+
+    store.on_saves_finished({1: 1, 2: 2})
+    assert list(store.take_finished_saves()) == [2]
+    store.on_saves_finished({1: 1})
+    assert list(store.take_finished_saves()) == [1]
+
+
 def test_store_answers_pending_until_the_lookup_arrives():
     """An async lookup answers None until rank 0 replies, then per key, and
     returns that answer again while it is reused. It leases what it finds, so
@@ -1700,251 +1700,6 @@ def test_shutdown_scheduler_role_is_noop():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    ("kv_role", "save_decode_cache"),
-    [("kv_both", False), ("kv_both", True), ("kv_consumer", True)],
-)
-@pytest.mark.parametrize("in_flight_tokens", [0, 12])
-def test_finish_during_prefill_saves_only_completed_kv(
-    kv_role, save_decode_cache, in_flight_tokens
-):
-    """Known prompt hashes must not publish uncomputed or in-flight KV."""
-    config = create_vllm_config(
-        kv_connector="MooncakeStoreConnector",
-        kv_role=kv_role,
-        kv_connector_extra_config={"save_decode_cache": save_decode_cache},
-    )
-    set_mtp_config(config)
-    with patch.object(scheduler, "LookupKeyClient"):
-        connector = mooncake_store_connector.MooncakeStoreConnector(
-            config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
-        )
-    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
-    kv_mgr: Any = SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
-        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
-    )
-    connector.bind_kv_cache_manager(kv_mgr)
-    owned = pool.get_new_blocks(2)
-    block_ids = ([b.block_id for b in owned],)
-    init_none_hash(sha256)
-    request = Request(
-        "abort-prefill",
-        list(range(64)),
-        SamplingParams(max_tokens=1),
-        None,
-        block_hasher=get_request_block_hasher(16, sha256, 1),
-    )
-    connector.update_state_after_alloc(request, KVCacheBlocks((owned,)), 0)
-    out = SchedulerOutput.make_empty()
-    out.scheduled_new_reqs = [
-        NewRequestData.from_request(request, block_ids, request.prefill_token_ids)
-    ]
-    out.num_scheduled_tokens = {request.request_id: 20}
-    out.total_num_scheduled_tokens = 20
-    out.kv_connector_block_state = KVConnectorBlockState(
-        {request.request_id}, lambda _: block_ids, {}
-    )
-    metadata = connector.build_connector_meta(out)
-    assert isinstance(metadata, MooncakeStoreConnectorMetadata)
-    jobs = metadata.requests
-    request.num_computed_tokens = 20
-
-    if in_flight_tokens:
-        out = SchedulerOutput.make_empty()
-        cached = out.scheduled_cached_reqs
-        cached.req_ids = [request.request_id]
-        cached.new_block_ids = [None]
-        cached.num_computed_tokens = [20]
-        cached.num_output_tokens = [0]
-        out.num_scheduled_tokens = {request.request_id: in_flight_tokens}
-        out.total_num_scheduled_tokens = in_flight_tokens
-        out.kv_connector_block_state = KVConnectorBlockState(
-            {request.request_id}, lambda _: block_ids, {}
-        )
-        metadata = connector.build_connector_meta(out)
-        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
-        jobs.extend(metadata.requests)
-        request.num_computed_tokens += in_flight_tokens
-        request.num_in_flight_tokens = in_flight_tokens
-
-    request.status = RequestStatus.FINISHED_ABORTED
-    connector.request_finished_all_groups(request, block_ids)
-    pool.free_blocks(owned)
-    out = SchedulerOutput.make_empty()
-    out.finished_req_ids = {request.request_id}
-    final = connector.build_connector_meta(out)
-    # The producer already scheduled this prefix; the consumer has not.
-    assert isinstance(final, MooncakeStoreConnectorMetadata)
-    assert [m.token_len_chunk for m in final.requests] == (
-        [16] if kv_role == "kv_consumer" else []
-    )
-    assert all(m.completed_token_len == 20 for m in final.requests)
-    jobs.extend(final.requests)
-    completed_saves: dict[int, int] = {}
-    for job in jobs:
-        assert job.store_job_id is not None
-        completed_saves[job.store_job_id] = 1
-    connector.update_connector_output(
-        KVConnectorOutput(
-            kv_connector_worker_meta=MooncakeStoreWorkerMetadata(
-                completed_saves=completed_saves,
-            ),
-        )
-    )
-    assert [b.ref_cnt for b in owned] == [0, 0]
-    empty_metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
-    assert isinstance(empty_metadata, MooncakeStoreConnectorMetadata)
-    assert empty_metadata.requests == []
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("tail_first", [False, True])
-@pytest.mark.parametrize("tail_completes_first", [False, True])
-@pytest.mark.parametrize("stale_in_flight_tokens", [0, 2])
-def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
-    tail_first, tail_completes_first, stale_in_flight_tokens
-):
-    """One request can finish with both a checkpoint and newly hashed KV."""
-    config = _make_vllm_config()
-    config.cache_config.prefix_match_unit = 4
-    set_mtp_config(config)
-    kv_config = KVCacheConfig(
-        num_blocks=32,
-        kv_cache_tensors=[],
-        cache_hit_alignment_tokens=4,
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["attn"],
-                AttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
-            make_kv_cache_group(
-                ["mamba"],
-                mamba_layer(
-                    block_size=16,
-                    shapes=((1,),),
-                    dtypes=(torch.float32,),
-                    enable_prefix_caching=True,
-                ),
-            ),
-        ],
-    )
-    with patch.object(scheduler, "LookupKeyClient"):
-        connector = mooncake_store_connector.MooncakeStoreConnector(
-            config,
-            KVConnectorRole.SCHEDULER,
-            kv_config,
-        )
-    pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
-    kv_mgr: Any = SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
-        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
-    )
-    connector.bind_kv_cache_manager(kv_mgr)
-    owned = pool.get_new_blocks(3)
-    block_ids = ([b.block_id for b in owned[:2]], [owned[2].block_id])
-    init_none_hash(sha256)
-    request = Request(
-        "finish",
-        list(range(32)),
-        SamplingParams(max_tokens=1),
-        None,
-        block_hasher=get_request_block_hasher(4, sha256, 1),
-        resumable=bool(stale_in_flight_tokens),
-    )
-    connector.update_state_after_alloc(
-        request,
-        KVCacheBlocks((owned[:2], owned[2:])),
-        0,
-    )
-    out = SchedulerOutput.make_empty()
-    out.scheduled_new_reqs = [
-        NewRequestData.from_request(request, block_ids, request.prefill_token_ids)
-    ]
-    out.num_scheduled_tokens = {request.request_id: 32}
-    out.total_num_scheduled_tokens = 32
-    out.kv_connector_block_state = KVConnectorBlockState(
-        {request.request_id},
-        lambda _: block_ids,
-        {},
-    )
-    initial = connector.build_connector_meta(out)
-    assert isinstance(initial, MooncakeStoreConnectorMetadata)
-    assert len(initial.requests) == 1
-    assert initial.requests[0].token_len_chunk == 16
-    initial_job_id = initial.requests[0].store_job_id
-    assert initial_job_id is not None
-    connector.update_connector_output(
-        KVConnectorOutput(
-            kv_connector_worker_meta=MooncakeStoreWorkerMetadata(
-                completed_saves={initial_job_id: 1},
-            ),
-        )
-    )
-    request.num_computed_tokens = 32
-    request.append_output_token_ids(32)
-    assert len(request.block_hashes) == 8
-    # A streaming turn has already rolled back its stale in-flight work.
-    request.num_in_flight_tokens = stale_in_flight_tokens
-    request.num_stale_output_tokens = stale_in_flight_tokens
-
-    def finish_tail():
-        connector.register_finished_partial_tail(
-            request,
-            block_ids,
-            [(1, owned[2].block_id, 28)],
-        )
-
-    if tail_first:
-        finish_tail()
-    connector.request_finished_all_groups(request, block_ids)
-    if not tail_first:
-        finish_tail()
-    pool.free_blocks(owned)
-    assert [b.ref_cnt for b in owned] == [1, 2, 1]
-
-    out = SchedulerOutput.make_empty()
-    out.finished_req_ids = {request.request_id}
-    final = connector.build_connector_meta(out)
-    assert isinstance(final, MooncakeStoreConnectorMetadata)
-    assert sorted(m.token_len_chunk for m in final.requests) == [0, 32]
-    assert len({m.store_job_id for m in final.requests}) == 2
-    tail_job = next(m for m in final.requests if m.token_len_chunk == 0)
-    full_job = next(m for m in final.requests if m.token_len_chunk == 32)
-    first_job, second_job = (
-        (tail_job, full_job) if tail_completes_first else (full_job, tail_job)
-    )
-    assert first_job.store_job_id is not None
-    assert second_job.store_job_id is not None
-    connector.update_connector_output(
-        KVConnectorOutput(
-            kv_connector_worker_meta=MooncakeStoreWorkerMetadata(
-                completed_saves={first_job.store_job_id: 1},
-            ),
-        )
-    )
-    assert [b.ref_cnt for b in owned] == (
-        [1, 1, 0] if tail_completes_first else [0, 1, 1]
-    )
-    connector.update_connector_output(
-        KVConnectorOutput(
-            kv_connector_worker_meta=MooncakeStoreWorkerMetadata(
-                completed_saves={second_job.store_job_id: 1},
-            ),
-        )
-    )
-    assert [b.ref_cnt for b in owned] == [0, 0, 0]
-    empty_metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
-    assert isinstance(empty_metadata, MooncakeStoreConnectorMetadata)
-    assert empty_metadata.requests == []
-
-
-@pytest.mark.cpu_test
 @pytest.mark.parametrize("all_supported", [False, True])
 def test_store_uses_multi_connectors_final_hash_protocol(all_supported):
     num_lookahead = 2
@@ -1973,13 +1728,11 @@ def test_store_uses_multi_connectors_final_hash_protocol(all_supported):
             kv_config,
         )
     assert isinstance(connector, MultiConnector)
-    store_connector = connector.sub_connectors[0]
-    assert isinstance(store_connector, mooncake_store_connector.MooncakeStoreConnector)
-    assert store_connector.connector_scheduler is not None
-    coord = store_connector.connector_scheduler._store_coord
-    assert coord is not None
+    assert isinstance(
+        connector.sub_connectors[0], mooncake_store_connector.MooncakeStoreConnector
+    )
     # An unsupported sibling only warns; the lookahead stays.
-    assert coord.num_hash_lookahead_tokens == num_lookahead
+    assert config.num_hash_lookahead_tokens == num_lookahead
 
 
 @pytest.mark.cpu_test
@@ -2006,7 +1759,9 @@ def test_lookahead_hashed_prefix_is_retried_without_new_blocks():
     engine_scheduler.add_request(request)
     first = engine_scheduler.schedule()
     assert isinstance(first.kv_connector_metadata, MooncakeStoreConnectorMetadata)
-    assert [m.token_len_chunk for m in first.kv_connector_metadata.requests] == [16]
+    assert [save.job.tokens for save in first.kv_connector_metadata.saves] == [
+        range(0, 16)
+    ]
     engine_scheduler.update_from_output(
         first,
         ModelRunnerOutput(
@@ -2017,11 +1772,11 @@ def test_lookahead_hashed_prefix_is_retried_without_new_blocks():
     second = engine_scheduler.schedule()
     assert second.scheduled_cached_reqs.new_block_ids == [None]
     assert isinstance(second.kv_connector_metadata, MooncakeStoreConnectorMetadata)
-    assert [m.token_len_chunk for m in second.kv_connector_metadata.requests] == [32]
-    (meta,) = second.kv_connector_metadata.requests
-    assert meta.num_hash_lookahead_tokens == 1
-    assert meta.token_ids is not None
-    assert meta.token_ids[-1] == 32
+    (save,) = second.kv_connector_metadata.saves
+    assert save.job.tokens == range(16, 32)
+    assert save.num_hash_lookahead_tokens == 1
+    assert save.token_ids is not None
+    assert save.token_ids[-1] == 32
 
 
 @pytest.mark.cpu_test
@@ -2047,5 +1802,6 @@ def test_reset_running_requests_resumes_in_reporting_step():
     resumed = engine_scheduler.schedule()
     assert resumed.preempted_req_ids == {"req-0"}
     assert isinstance(resumed.kv_connector_metadata, MooncakeStoreConnectorMetadata)
-    (meta,) = resumed.kv_connector_metadata.requests
-    assert meta.can_save
+    (save,) = resumed.kv_connector_metadata.saves
+    # The second block's hash waits for a lookahead token.
+    assert save.job.tokens == range(0, 16)

@@ -469,8 +469,8 @@ steps:
 
 # The step above excludes vllm/distributed/kv_transfer/.
 # No AMD mirror: CPU-only unit tests.
-- label: ":computer: (CPU) KV Store Load Planner"
-  key: kv-store-load-planner-cpu
+- label: ":computer: (CPU) KV Store Planners"
+  key: kv-store-planners-cpu
   automatic_shard: true
   depends_on:
     - image-build-cpu
@@ -480,7 +480,10 @@ steps:
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/v1/kv_connector/unit/test_store_load_planner.py
+    - >-
+      pytest -v -s
+      tests/v1/kv_connector/unit/test_store_load_planner.py
+      tests/v1/kv_connector/unit/test_store_save_planner.py
 
 - label: ":nvidia: (H200 MIG 18GB) Extract Hidden States Integration"
   key: extract-hidden-states-integration

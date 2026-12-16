@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import ReqMeta
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import SaveJob
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -17,7 +17,7 @@ class MooncakeStoreService:
 
     def __init__(self, store: Any) -> None:
         self.store = store
-        self.save_queue: queue.Queue[ReqMeta | None] = queue.Queue()
+        self.save_queue: queue.Queue[SaveJob | None] = queue.Queue()
         self.load_queue: queue.Queue[StoreLoadJob] = queue.Queue()
 
     @staticmethod

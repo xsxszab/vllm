@@ -32,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVStoreConnector,
     LookupResult,
     StoreLoadJob,
+    StoreSaveJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -769,7 +770,10 @@ class MockStoreKVConnector(MockKVConnector):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._store = HeldKeysStore()
+        extra_config = self._kv_transfer_config.kv_connector_extra_config
+        self._store = HeldKeysStore(
+            saves_decode=extra_config.get("save_decode_cache", False)
+        )
 
     @property
     def store_connector(self) -> "HeldKeysStore":
@@ -782,10 +786,17 @@ KVConnectorFactory.register_connector(
 
 
 class HeldKeysStore(KVStoreConnector):
-    """A KV store holding the keys of `held`, as (KV cache group id, end)."""
+    """A KV store holding the keys of `held`, as (KV cache group id, end). It
+    records the save jobs core sends (`saves`) and reports those listed in
+    `finished_saves` finished."""
 
-    def __init__(self, held: Iterable[tuple[int, int]] = ()):
+    def __init__(
+        self, held: Iterable[tuple[int, int]] = (), saves_decode: bool = False
+    ):
         self.held = set(held)
+        self._saves_decode = saves_decode
+        self.saves: list[StoreSaveJob] = []
+        self.finished_saves: list[int] = []
         self.pending = False
         # Whether a prefetch starts a lookup.
         self.prefetches = False
@@ -829,6 +840,17 @@ class HeldKeysStore(KVStoreConnector):
 
     def discard_lookup(self, request_id):
         self.discarded.append(request_id)
+
+    @property
+    def saves_decode(self) -> bool:
+        return self._saves_decode
+
+    def save(self, request, job):
+        self.saves.append(job)
+
+    def take_finished_saves(self) -> list[int]:
+        finished, self.finished_saves = self.finished_saves, []
+        return finished
 
 
 def make_store_load_planner(

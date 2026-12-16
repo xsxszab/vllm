@@ -19,7 +19,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -57,15 +57,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     get_shared_transfer_engine,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
-    MooncakeStoreCoordinator,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BlobBlockHashes,
     ChunkedTokenDatabase,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
-    ReqMeta,
+    SaveJob,
     store_group_index,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
@@ -106,6 +103,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     maybe_convert_block_hash,
+    resolve_dcp_kv_block_size,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.kv_cache_interface import (
@@ -555,7 +553,7 @@ class KVTransferThread(threading.Thread):
         self.kv_event_lock = threading.Lock()
         self.kv_events: list[BlockStored] = []
 
-    def add_request(self, request: ReqMeta) -> None:
+    def add_request(self, request: Any) -> None:
         self.request_queue.put(request)
 
     def get_and_clear_finished_requests(self) -> set[str]:
@@ -624,12 +622,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
     def __init__(
         self,
         store_service: MooncakeStoreService,
-        coord: MooncakeStoreCoordinator,
+        store_group_ids: Mapping[int, int],
         token_databases: list[ChunkedTokenDatabase],
         block_size: int,
         tp_rank: int,
         group_put_steps: Sequence[int],
-        kv_role: str,
         ready_event: threading.Event,
         enable_kv_event: bool = False,
         replicate_config: Any = None,
@@ -649,24 +646,24 @@ class KVCacheStoreSendingThread(KVTransferThread):
             request_queue=store_service.save_queue,
         )
         self.store_service = store_service
+        # KV cache group id -> index of its token database.
+        self.store_group_ids = store_group_ids
         # Only ranks with identical group bytes may stripe PUTs (e.g., MLA).
         self.group_put_steps = group_put_steps
-        self.coord = coord
-        self.kv_role = kv_role
         self.group_participates = (
             list(group_participates)
             if group_participates is not None
             else [True] * len(token_databases)
         )
-        # req_id -> ids of its store jobs that are still queued or running.
-        # Keying by store_job_id, which never repeats for the engine's lifetime,
+        # req_id -> ids of its save jobs that are still queued or running.
+        # Keying by job id, which never repeats for the engine's lifetime,
         # rather than counting jobs per request id makes the ledger immune to id
         # reuse across preemption: a job left over from a retired generation is
         # missing from the set its resumed generation builds, so it can no longer
         # retire that generation, rewind its resume offset, or mark it skipped.
         self.stored_requests: dict[str, set[int]] = {}
-        # store_job_id -> times this rank finished with it, drained every step
-        # so the scheduler can release the blocks it referenced for those jobs.
+        # job id -> times this rank finished with it, drained every step so the
+        # scheduler can release the blocks it holds for those jobs.
         self._completed_saves: dict[int, int] = {}
         self.enable_kv_event = enable_kv_event
         # Caller always passes a non-None ReplicateConfig — see
@@ -679,26 +676,22 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self._store_pressure_active = False
         self._skip_store_requests: set[str] = set()
 
-        # Per-request high-water mark of complete hybrid checkpoints.
+        # Per-request prefix this rank saved with every key of it.
         self._saved_offset: dict[str, int] = {}
         # Retained only after a failed store so retry events can recover the
         # token suffix without full snapshots on the normal path.
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
-    def add_request(self, request: ReqMeta) -> None:
+    def add_request(self, request: SaveJob) -> None:
         # Register before enqueueing so a job is never picked up unledgered.
-        assert request.store_job_id is not None
+        job = request.job
         with self.done_task_lock:
-            self.stored_requests.setdefault(request.req_id, set()).add(
-                request.store_job_id
-            )
+            self.stored_requests.setdefault(job.request_id, set()).add(job.job_id)
         super().add_request(request)
 
-    def is_live_store_job(self, req_meta: ReqMeta) -> bool:
+    def is_live_store_job(self, save: SaveJob) -> bool:
         with self.done_task_lock:
-            return req_meta.store_job_id in self.stored_requests.get(
-                req_meta.req_id, ()
-            )
+            return save.job.job_id in self.stored_requests.get(save.job.request_id, ())
 
     def delete_finished_stored_request(self, req_id: str):
         with self.done_task_lock:
@@ -708,23 +701,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._saved_offset.pop(req_id, None)
             self._retry_token_ids.pop(req_id, None)
 
-    def finish_store_job(self, req_meta: ReqMeta) -> None:
+    def finish_store_job(self, save: SaveJob) -> None:
         """Retire a job from the ledger and report its blocks as no longer read.
 
         Every path out of a job must reach this, skips and failures included: a
-        job that never reports leaves its blocks referenced for the rest of the
-        run. The discard is a no-op for a job whose generation already retired.
+        job that never reports leaves its blocks held for the rest of the run.
+        The discard is a no-op for a job whose generation already retired.
         """
-        store_job_id = req_meta.store_job_id
-        assert store_job_id is not None, (
-            "a queued store job always carries a store_job_id"
-        )
+        job = save.job
         with self.done_task_lock:
-            live = self.stored_requests.get(req_meta.req_id)
+            live = self.stored_requests.get(job.request_id)
             if live is not None:
-                live.discard(store_job_id)
-            self._completed_saves[store_job_id] = (
-                self._completed_saves.get(store_job_id, 0) + 1
+                live.discard(job.job_id)
+            self._completed_saves[job.job_id] = (
+                self._completed_saves.get(job.job_id, 0) + 1
             )
 
     def take_completed_saves(self) -> dict[int, int]:
@@ -733,41 +723,40 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._completed_saves = {}
         return completed
 
-    def _record_saved_offset(self, req_meta: ReqMeta, offset: int) -> None:
+    def _record_saved_offset(self, save: SaveJob, offset: int) -> None:
         # Guard on job liveness so neither a concurrent finish/preempt pop nor a
         # stale job's offset is written back over the live generation's.
+        job = save.job
         with self.done_task_lock:
-            if req_meta.store_job_id in self.stored_requests.get(req_meta.req_id, ()):
-                self._saved_offset[req_meta.req_id] = max(
-                    self._saved_offset.get(req_meta.req_id, 0), offset
+            if job.job_id in self.stored_requests.get(job.request_id, ()):
+                self._saved_offset[job.request_id] = max(
+                    self._saved_offset.get(job.request_id, 0), offset
                 )
 
-    def _get_retry_token_ids(self, req_meta: ReqMeta) -> tuple[int, list[int]] | None:
-        """Return retry state only if this store job is still live."""
+    def _get_retry_token_ids(self, save: SaveJob) -> tuple[int, list[int]] | None:
+        """Return retry state only if this save job is still live."""
+        job = save.job
         with self.done_task_lock:
-            if req_meta.store_job_id not in self.stored_requests.get(
-                req_meta.req_id, ()
-            ):
+            if job.job_id not in self.stored_requests.get(job.request_id, ()):
                 return None
-            return self._retry_token_ids.get(req_meta.req_id)
+            return self._retry_token_ids.get(job.request_id)
 
     def _update_retry_token_ids(
         self,
-        req_meta: ReqMeta,
+        save: SaveJob,
         save_completed: bool,
         token_ids_start: int,
         event_token_ids: list[int] | None,
     ) -> None:
         """Update retry state without letting a stale job touch a reused ID."""
+        job = save.job
         with self.done_task_lock:
-            if req_meta.store_job_id not in self.stored_requests.get(
-                req_meta.req_id, ()
-            ):
+            if job.job_id not in self.stored_requests.get(job.request_id, ()):
                 return
             if save_completed:
-                self._retry_token_ids.pop(req_meta.req_id, None)
+                self._retry_token_ids.pop(job.request_id, None)
             elif event_token_ids is not None:
-                self._retry_token_ids[req_meta.req_id] = (
+                self._retry_token_ids[job.request_id] = (
                     token_ids_start,
                     event_token_ids,
                 )
@@ -776,14 +765,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
         with self.done_task_lock:
             return self._store_pressure_active and req_id in self._skip_store_requests
 
-    def _mark_request_skipped_for_pressure(self, req_meta: ReqMeta) -> bool:
-        req_id = req_meta.req_id
+    def _mark_request_skipped_for_pressure(self, save: SaveJob) -> bool:
+        req_id = save.job.request_id
         with self.done_task_lock:
             already_skipped = req_id in self._skip_store_requests
             self._store_pressure_active = True
             # The pressure itself is global, but only a live job may sentence its
             # own request to being skipped.
-            if req_meta.store_job_id in self.stored_requests.get(req_id, ()):
+            if save.job.job_id in self.stored_requests.get(req_id, ()):
                 self._skip_store_requests.add(req_id)
         return already_skipped
 
@@ -795,56 +784,68 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._skip_store_requests.clear()
         return True
 
+    def _job_keys(
+        self, save: SaveJob
+    ) -> Iterator[tuple[int, int, list[int], list[int]]]:
+        """The job's keys of each group this rank stores: (token database
+        index, block size, key ends, their GPU blocks)."""
+        keys = save.job.keys
+        offset = 0
+        for group_id, block_size, ends in zip(
+            keys.group_ids, keys.block_sizes, keys.ends
+        ):
+            block_ids = save.job.block_ids[offset : offset + len(ends)]
+            offset += len(ends)
+            g_idx = self.store_group_ids[group_id]
+            if self.group_participates[g_idx]:
+                yield g_idx, block_size, ends, block_ids
+
     def _boundary_puts(
-        self, req_meta: ReqMeta
+        self, save: SaveJob
     ) -> list[tuple[str, list[int], list[int], KeyMetadata]]:
-        """Build Store chunks from scheduler-resolved, pinned blocks.
+        """Build Store chunks from the job's handed-off blocks, each keyed by
+        the prefix up to its key's end.
 
         Attention pages may contain several chunks. Mamba entries retain the
         exact handed-off state block under its checkpoint hash.
         """
-        hash_block_size = self.coord.hash_block_size
+        block_hashes = save.job.keys.block_hashes
         puts: list[tuple[str, list[int], list[int], KeyMetadata]] = []
-        for group_id, block_id, num_tokens in req_meta.boundary_puts or []:
-            if (
-                not self.group_participates[group_id]
-                or num_tokens == 0
-                or block_id == NULL_BLOCK_ID
-            ):
-                continue
-            assert num_tokens % hash_block_size == 0, (
-                f"Boundary put at {num_tokens} tokens is not a multiple of the "
-                f"hash block size {hash_block_size}"
-            )
-            hash_idx = num_tokens // hash_block_size - 1
-            if hash_idx >= len(req_meta.block_hashes):
-                continue
-            db = self.token_databases[group_id]
-            # Distribute across ranks by the same rule as normal chunks.
-            put_step = self.group_put_steps[group_id]
-            put_step_rank = (self.tp_rank + group_id) % put_step
+        for g_idx, _, ends, block_ids in self._job_keys(save):
+            db = self.token_databases[g_idx]
+            hash_block_size = db.hash_block_size
+            # Distribute across ranks by the same rule as prefix chunks.
+            put_step = self.group_put_steps[g_idx]
+            put_step_rank = (self.tp_rank + g_idx) % put_step
             shard_ids = db.store_layout.local_shard_ids
             block_size = db.store_layout.block_size
-            block_start = (cdiv(num_tokens, block_size) - 1) * block_size
-            for start in range(block_start, num_tokens, db.chunk_size):
-                if start // db.chunk_size % put_step != put_step_rank:
-                    continue
-                end = min(start + db.chunk_size, num_tokens)
-                key_hash = req_meta.block_hashes[end // hash_block_size - 1]
-                addrs, sizes, _ = db.store_layout.prepare_values(
-                    [(start - block_start, end - block_start)] * len(shard_ids),
-                    [block_id],
-                    shard_ids,
+            for num_tokens, block_id in zip(ends, block_ids):
+                assert num_tokens % hash_block_size == 0, (
+                    f"Boundary put at {num_tokens} tokens is not a multiple of "
+                    f"the hash block size {hash_block_size}"
                 )
-                for shard_id, addr, size in zip(shard_ids, addrs, sizes, strict=True):
-                    puts.append(
-                        (
-                            db.store_layout.key_for(shard_id, key_hash),
-                            addr,
-                            size,
-                            db.metadata,
-                        )
+                block_start = (cdiv(num_tokens, block_size) - 1) * block_size
+                for start in range(block_start, num_tokens, db.chunk_size):
+                    if start // db.chunk_size % put_step != put_step_rank:
+                        continue
+                    end = min(start + db.chunk_size, num_tokens)
+                    key_hash = block_hashes[end // hash_block_size - 1]
+                    addrs, sizes, _ = db.store_layout.prepare_values(
+                        [(start - block_start, end - block_start)] * len(shard_ids),
+                        [block_id],
+                        shard_ids,
                     )
+                    for shard_id, addr, size in zip(
+                        shard_ids, addrs, sizes, strict=True
+                    ):
+                        puts.append(
+                            (
+                                db.store_layout.key_for(shard_id, key_hash),
+                                addr,
+                                size,
+                                db.metadata,
+                            )
+                        )
         return puts
 
     def _check_keys_exist(self, req_id: str, keys: list[str]) -> list[int] | None:
@@ -883,23 +884,16 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return None
         return results
 
-    def _maybe_offload_boundary_states(self, req_meta: ReqMeta) -> bool:
-        """Persist this job's boundary puts, deduped against the store.
-
-        These are every mamba key the connector writes (`store_mask` excludes
-        mamba groups from the positional normal save) plus the other groups'
-        partial-tail blocks in the normal save's lcm gap.
-
-        Returns:
-            True when no put is needed or every put succeeds, False otherwise.
-
-        """
-        if not req_meta.boundary_puts or not req_meta.block_hashes:
-            return True
-        puts = self._boundary_puts(req_meta)
-
+    def _offload_boundary_states(self, save: SaveJob) -> None:
+        """Persist a handoff job's blocks, deduped against the store: Mamba
+        states, which prefix jobs never write, and the other groups' blocks of
+        the prompt's partial tail."""
+        if not save.job.keys.block_hashes:
+            return
+        puts = self._boundary_puts(save)
         if not puts:
-            return True
+            return
+        req_id = save.job.request_id
         keys = [key for key, _, _, _ in puts]
         addrs = [addr for _, addr, _, _ in puts]
         sizes = [size for _, _, size, _ in puts]
@@ -911,20 +905,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self.enable_group_semantics and self.supports_group_ids
             else None
         )
-        exists = self._check_keys_exist(req_meta.req_id, keys)
+        exists = self._check_keys_exist(req_id, keys)
         if exists is None:
-            return False
+            return
         missing = [i for i, e in enumerate(exists) if e != 1]
         if not missing:
-            return True
+            return
         keys = [keys[i] for i in missing]
         addrs = [addrs[i] for i in missing]
         sizes = [sizes[i] for i in missing]
         if group_ids is not None:
             group_ids = [group_ids[i] for i in missing]
-        if req_meta.current_event is not None:
+        if save.current_event is not None:
             # Fence the CoW block copy enqueued earlier this step.
-            req_meta.current_event.synchronize()
+            save.current_event.synchronize()
         if group_ids is not None:
             assert len(group_ids) == len(keys)
             self.replicate_config.group_ids = group_ids
@@ -943,10 +937,10 @@ class KVCacheStoreSendingThread(KVTransferThread):
             )
             logger.error(
                 "Failed to put boundary-state keys for request %s: %s",
-                req_meta.req_id,
+                req_id,
                 e,
             )
-            return False
+            return
 
         failed = [i for i, value in enumerate(res) if value < 0]
         self._record_operation(
@@ -962,43 +956,36 @@ class KVCacheStoreSendingThread(KVTransferThread):
             logger.warning(
                 "Boundary-state put failed for request %s: %d/%d keys failed "
                 "(codes=%s)",
-                req_meta.req_id,
+                req_id,
                 len(failed),
                 len(keys),
                 failed_codes,
             )
             if MOONCAKE_NO_AVAILABLE_HANDLE in failed_codes:
-                self._mark_request_skipped_for_pressure(req_meta)
-            return False
+                self._mark_request_skipped_for_pressure(save)
+            return
 
         if self._clear_store_pressure():
             logger.info(
                 "Mooncake CPU/disk offloading pressure cleared after a "
                 "successful boundary-state batch"
             )
-        return True
 
-    def _handle_request(self, req_meta: ReqMeta):
+    def _handle_request(self, save: SaveJob):
         # The single `finally` is the only way out, so the scheduler releases
-        # this job's GPU block references however the job ends.
+        # this job's GPU blocks however the job ends.
+        job = save.job
+        tokens = job.tokens
         save_completed = False
-        available_token_len = 0
-        checkpoint_len = 0
-        req_id = req_meta.req_id
-        event_token_ids = req_meta.token_ids
-        token_ids_start = req_meta.token_ids_start
+        req_id = job.request_id
+        event_token_ids = save.token_ids
+        token_ids_start = tokens.start if tokens is not None else 0
         try:
-            lcm_block_size = self.coord.lcm_block_size
-            available_token_len = req_meta.token_len_chunk
-            checkpoint_len = available_token_len // lcm_block_size * lcm_block_size
-            block_ids_per_group = req_meta.block_ids
-            current_event = req_meta.current_event
-
-            if not self.is_live_store_job(req_meta):
+            if not self.is_live_store_job(save):
                 return
 
             if self.enable_kv_event:
-                retry_token_ids = self._get_retry_token_ids(req_meta)
+                retry_token_ids = self._get_retry_token_ids(save)
                 if retry_token_ids is not None and event_token_ids is not None:
                     retry_start, retry_ids = retry_token_ids
                     if retry_start <= token_ids_start <= retry_start + len(retry_ids):
@@ -1015,31 +1002,17 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 )
                 return
 
-            # Offload the handed-off mamba boundary states (independent of the
-            # normal positional save, which may be skipped this step).
-            if not self._maybe_offload_boundary_states(req_meta):
+            if tokens is None:
+                self._offload_boundary_states(save)
                 return
 
+            # The keys this rank has not saved with an earlier job of the
+            # request: a failed or skipped job is retried by the next one.
             save_start = self._saved_offset.get(req_id, 0)
-            if checkpoint_len <= save_start:
+            if tokens.stop <= save_start:
                 return
 
-            # Within each lcm region only per-spec relevant chunks are loaded
-            # (e.g., SWA or linear attn), so mask out irrelevant chunks
-            replay_boundary = req_meta.prefill_end_tokens
-            if (
-                self.kv_role == "kv_consumer"
-                and replay_boundary is not None
-                and checkpoint_len > replay_boundary
-            ):
-                replay_boundary = checkpoint_len + 1
-            # Successful saves advance by complete scheduler-aligned intervals.
-            store_masks = self.coord.store_mask(
-                checkpoint_len,
-                save_start,
-                num_prompt_tokens=replay_boundary,
-            )
-
+            block_hashes = job.keys.block_hashes
             starts: list[int] = []
             ends: list[int] = []
             keys: list[str] = []
@@ -1048,52 +1021,48 @@ class KVCacheStoreSendingThread(KVTransferThread):
             )
             group_indices: list[int] = []
             store_shard_ids: list[StoreShardId] = []
+            # Token database index -> its block table, by block index.
+            group_block_tables: dict[int, list[int]] = {}
             missing_source_blocks = False
-            for g_idx, db in enumerate(self.token_databases):
-                if not self.group_participates[g_idx]:
-                    continue
+            for g_idx, key_block_size, key_ends, key_block_ids in self._job_keys(save):
+                db = self.token_databases[g_idx]
+                layout_block_size = db.store_layout.block_size
+                block_table = group_block_tables[g_idx] = [NULL_BLOCK_ID] * (
+                    tokens.stop // layout_block_size
+                )
                 # Rotate the stride phase per group to balance load across ranks.
                 put_step = self.group_put_steps[g_idx]
                 put_step_rank = (self.tp_rank + g_idx) % put_step
-                store_mask = store_masks[g_idx]
-                group_blocks = block_ids_per_group[g_idx]
-                for start, end, block_hash in db.process_tokens(
-                    checkpoint_len,
-                    req_meta.block_hashes,
-                    mask_num=save_start,
-                    put_step=put_step,
-                    put_step_rank=put_step_rank,
-                ):
-                    block_idx = start // db.store_layout.block_size
-                    if store_mask is not None:
-                        mask_idx = block_idx - cdiv(
-                            save_start, db.store_layout.block_size
-                        )
-                        if (
-                            not 0 <= mask_idx < len(store_mask)
-                            or not store_mask[mask_idx]
-                        ):
-                            continue
-                    if block_idx >= len(group_blocks) or (
-                        group_blocks[block_idx] == NULL_BLOCK_ID
-                    ):
+                for key_end, block_id in zip(key_ends, key_block_ids):
+                    block_start = key_end - key_block_size
+                    if block_start < save_start:
+                        continue
+                    if block_id == NULL_BLOCK_ID:
                         missing_source_blocks = True
                         logger.debug(
                             "Skipping unavailable Mooncake store source block "
                             "(req=%s, group=%d, block=%d)",
                             req_id,
                             g_idx,
-                            block_idx,
+                            block_start // layout_block_size,
                         )
                         continue
-                    for store_shard_id in db.store_layout.local_shard_ids:
-                        starts.append(start)
-                        ends.append(end)
-                        keys.append(db.store_layout.key_for(store_shard_id, block_hash))
-                        group_indices.append(g_idx)
-                        store_shard_ids.append(store_shard_id)
-                        if event_specs is not None:
-                            event_specs.append((start, end, g_idx, block_hash))
+                    block_table[block_start // layout_block_size] = block_id
+                    for start in range(block_start, key_end, db.chunk_size):
+                        if start // db.chunk_size % put_step != put_step_rank:
+                            continue
+                        end = min(start + db.chunk_size, key_end)
+                        block_hash = block_hashes[end // db.hash_block_size - 1]
+                        for store_shard_id in db.store_layout.local_shard_ids:
+                            starts.append(start)
+                            ends.append(end)
+                            keys.append(
+                                db.store_layout.key_for(store_shard_id, block_hash)
+                            )
+                            group_indices.append(g_idx)
+                            store_shard_ids.append(store_shard_id)
+                            if event_specs is not None:
+                                event_specs.append((start, end, g_idx, block_hash))
 
             if not keys:
                 save_completed = not missing_source_blocks
@@ -1162,14 +1131,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 db = self.token_databases[g_idx]
                 group_addrs, group_sizes, _ = db.store_layout.prepare_values(
                     chunks,
-                    block_ids_per_group[g_idx],
+                    group_block_tables[g_idx],
                     shards_per_group[g_idx],
                 )
                 addrs.extend(group_addrs)
                 sizes.extend(group_sizes)
 
-            if current_event is not None:
-                current_event.synchronize()
+            if save.current_event is not None:
+                save.current_event.synchronize()
 
             if group_ids is not None:
                 assert len(group_ids) == len(keys)
@@ -1221,7 +1190,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     )
                 if (
                     MOONCAKE_NO_AVAILABLE_HANDLE in failed_codes
-                    and not self._mark_request_skipped_for_pressure(req_meta)
+                    and not self._mark_request_skipped_for_pressure(save)
                 ):
                     logger.warning(
                         "Detected Mooncake CPU/disk offloading pressure "
@@ -1267,19 +1236,19 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         event_token_ids[s - token_ids_start : end - token_ids_start]
                         if event_token_ids is not None
                         and token_ids_start <= s
-                        and end + req_meta.num_hash_lookahead_tokens <= token_ids_end
+                        and end + save.num_hash_lookahead_tokens <= token_ids_end
                         else []
                     )
                     lookahead_token_ids = None
                     if (
                         token_ids
-                        and req_meta.num_hash_lookahead_tokens
+                        and save.num_hash_lookahead_tokens
                         and event_token_ids is not None
                     ):
                         offset = end - token_ids_start
                         lookahead_token_ids = [
                             event_token_ids[
-                                offset : offset + req_meta.num_hash_lookahead_tokens
+                                offset : offset + save.num_hash_lookahead_tokens
                             ]
                         ]
                     stored_events.append(
@@ -1289,7 +1258,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             # blocks, so derive the predecessor from the request.
                             parent_block_hash=(
                                 maybe_convert_block_hash(
-                                    req_meta.block_hashes[s // db.hash_block_size - 1]
+                                    block_hashes[s // db.hash_block_size - 1]
                                 )
                                 if s > 0
                                 else None
@@ -1308,15 +1277,16 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 self.update_kv_event(stored_events)
         finally:
             if save_completed:
-                self._record_saved_offset(req_meta, checkpoint_len)
-            if self.enable_kv_event and available_token_len:
+                assert tokens is not None
+                self._record_saved_offset(save, tokens.stop)
+            if self.enable_kv_event and tokens is not None:
                 self._update_retry_token_ids(
-                    req_meta,
+                    save,
                     save_completed,
                     token_ids_start,
                     event_token_ids,
                 )
-            self.finish_store_job(req_meta)
+            self.finish_store_job(save)
             self.request_queue.task_done()
 
 
@@ -1834,16 +1804,12 @@ class MooncakeStoreWorker:
             )
             return
 
-        if (
-            self.save_decode_cache
-            and kv_cache_config.has_mamba_layers
-            and kv_cache_config.prefix_cache_retention_interval == 0
-        ):
-            kv_cache_config.prefix_cache_retention_interval = None
-        self.coord = MooncakeStoreCoordinator.from_kv_cache_config(
-            kv_cache_config, vllm_config, self.block_size, self.hash_block_size
-        )
-        self._kv_cache_groups = self.coord.kv_cache_groups
+        # A block spans the tokens of one block-table entry.
+        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        self._kv_cache_groups = [
+            replace(group, block_size=resolve_dcp_kv_block_size(group, dcp_world_size))
+            for group in kv_cache_config.prefix_cacheable_groups
+        ]
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()
         )
@@ -2366,12 +2332,11 @@ class MooncakeStoreWorker:
             ready_event_sending = threading.Event()
             self.kv_send_thread = KVCacheStoreSendingThread(
                 self.store_service,
-                self.coord,
+                self.store_group_ids,
                 self.token_dbs,
                 self.block_size,
                 self.tp_rank,
                 self._group_tp_replication_factors,
-                self.kv_role,
                 ready_event_sending,
                 self.enable_kv_events,
                 self.store_replicate_config,
@@ -2448,18 +2413,13 @@ class MooncakeStoreWorker:
         for req_id in metadata.preempted_req_ids:
             self.kv_send_thread.delete_finished_stored_request(req_id)
 
-        current_event = None
-        for request in metadata.requests:
-            if request.can_save:
-                current_event = torch.cuda.Event()
-                current_event.record()
-                break
-
-        for request in metadata.requests:
-            if not request.can_save:
-                continue
-            request.current_event = current_event
-            self.kv_send_thread.add_request(request)
+        if not metadata.saves:
+            return
+        current_event = torch.cuda.Event()
+        current_event.record()
+        for save in metadata.saves:
+            save.current_event = current_event
+            self.kv_send_thread.add_request(save)
 
     def get_finished(
         self, finished_req_ids: set[str], meta: MooncakeStoreConnectorMetadata | None
@@ -2556,9 +2516,7 @@ class MooncakeStoreWorker:
         """
         assert self.kv_send_thread is not None
 
-        pending_save_req_ids = {
-            request.req_id for request in meta.requests if request.can_save
-        }
+        pending_save_req_ids = {save.job.request_id for save in meta.saves}
         for req_id in finished_req_ids | self.finished_store_req:
             if (
                 req_id in pending_save_req_ids
