@@ -255,7 +255,7 @@ def test_capacity_only_scheduler_allows_mamba_without_prefix_caching(
             kv_cache_config,
         )
         assert isinstance(connector, mooncake_store_connector.MooncakeStoreConnector)
-        assert connector.store_connector is None
+        assert connector.store_load_backend is None
         meta = connector.build_connector_meta(SchedulerOutput.make_empty())
 
     mock_client.return_value.lookup.assert_not_called()
@@ -891,7 +891,9 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         connector = mooncake_store_connector.MooncakeStoreConnector(
             vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
-    planner = StoreLoadPlanner(connector.store_connector, kv_cache_config, vllm_config)
+    planner = StoreLoadPlanner(
+        connector.store_load_backend, kv_cache_config, vllm_config
+    )
     init_none_hash(sha256)
     # 48 tokens: the hit may end at 32, so two keys are looked up.
     request = Request(
@@ -942,7 +944,7 @@ def test_discarded_lookup_queued_behind_a_slow_one_never_runs():
     gate, started = threading.Event(), threading.Event()
     sock.send_multipart.side_effect = lambda *args, **kwargs: started.set()
     sock.recv.side_effect = _gated_recv(gate)
-    store = connector.store_connector
+    store = connector.store_load_backend
     assert store is not None
     try:
         assert _lookup_non_block(client, "busy") is None
@@ -977,7 +979,9 @@ def test_deferred_load_reaches_the_workers(event):
         connector = mooncake_store_connector.MooncakeStoreConnector(
             vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
-    planner = StoreLoadPlanner(connector.store_connector, kv_cache_config, vllm_config)
+    planner = StoreLoadPlanner(
+        connector.store_load_backend, kv_cache_config, vllm_config
+    )
     _answer_every_key(make_socket.return_value)
     init_none_hash(sha256)
     request = Request(
@@ -1441,9 +1445,9 @@ def test_presence_round_trip_keeps_keys_and_answers():
     keys = KVKeys((1, 0), (16, 16), ([40], [16]), _HASHES, 8)
     assert protocol.decode_keys(protocol.encode_keys(keys), _HASHES, 8) == keys
     answer = protocol.encode_presence([False, True])
-    assert protocol.decode_presence(answer, 2, ("no", "yes")) == ["no", "yes"]
+    assert protocol.decode_presence(answer, 2) == [LookupResult.MISS, LookupResult.HIT]
     with pytest.raises(ValueError):
-        protocol.decode_presence(protocol.RESP_ERR, 2, (False, True))
+        protocol.decode_presence(protocol.RESP_ERR, 2)
 
 
 def test_scheduler_reset_connector_cache_invokes_connector_reset():

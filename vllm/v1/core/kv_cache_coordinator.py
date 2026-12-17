@@ -21,6 +21,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     PrefixLookupGroup,
     get_reusable_prefix_length,
     prefix_lookup_groups,
@@ -91,6 +92,17 @@ def replay_boundaries(
     return resend, num_prompt_tokens
 
 
+def ordered_prefix_lookup_groups(
+    groups: Sequence[KVCacheGroup],
+) -> list[PrefixLookupGroup]:
+    """`prefix_lookup_groups`, full attention first: its left-to-right scan
+    gives the tightest initial bound."""
+    return sorted(
+        prefix_lookup_groups(groups),
+        key=lambda group: not issubclass(group.manager_cls, FullAttentionManager),
+    )
+
+
 def find_prefix_cache_hit(
     lookup_groups: Sequence[PrefixLookupGroup],
     block_pools: Sequence[CachedBlockLookup],
@@ -112,7 +124,7 @@ def find_prefix_cache_hit(
     `block_pools` and `dcp_world_sizes` hold each KV cache group's cached blocks
     and DCP sharding; a pool is the group's own, or a view that also answers
     for blocks held outside it. `lookup_groups` are ordered as
-    `prefix_lookup_groups` returns them.
+    `ordered_prefix_lookup_groups` returns them.
 
     Returns:
         A tuple containing:
@@ -518,6 +530,23 @@ class KVCacheCoordinator(ABC):
             manager.reset_prefix_cache()
         return True
 
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None:
+        """Evict cached blocks whose hashed prefix extends past
+        `num_computed_tokens` (e.g. a request scheduled and then preempted in
+        the same step before execution)."""
+        for manager in self.single_type_managers:
+            pool = manager.block_pool
+            pool.evict_blocks(
+                {
+                    block.block_id
+                    for block in manager.req_to_blocks.get(request_id, ())
+                    if pool.is_block_unmaterialized(block)
+                    and (block.block_hash_num_tokens or 0) > num_computed_tokens
+                }
+            )
+
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
 
@@ -836,7 +865,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # per-request scratch and never take part in hit lookup; their slot in
         # the per-group hit tuple stays empty.
         groups = self.kv_cache_config.kv_cache_groups
-        self.attention_groups = prefix_lookup_groups(groups)
+        self.attention_groups = ordered_prefix_lookup_groups(groups)
 
         assert self.attention_groups, (
             "HybridKVCacheCoordinator requires at least one cacheable group."

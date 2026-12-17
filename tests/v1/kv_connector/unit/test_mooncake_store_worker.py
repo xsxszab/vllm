@@ -247,7 +247,6 @@ def _make_store_sending_thread(
     store: MagicMock,
     *,
     token_databases: list[ChunkedTokenDatabase] | None = None,
-    block_size: int = 16,
     tp_rank: int = 0,
     put_step: int = 1,
     store_group_ids: dict[int, int] | None = None,
@@ -265,7 +264,6 @@ def _make_store_sending_thread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
         store_group_ids=store_group_ids or {i: i for i in range(len(token_databases))},
         token_databases=token_databases,
-        block_size=block_size,
         tp_rank=tp_rank,
         group_put_steps=group_put_steps or [put_step] * len(token_databases),
         ready_event=threading.Event(),
@@ -293,7 +291,6 @@ def _make_store_recving_thread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
         store_group_ids={0: 0},
         token_databases=[token_database],
-        block_size=16,
         tp_rank=tp_rank,
         ready_event=threading.Event(),
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
@@ -812,7 +809,6 @@ def test_tp_shared_receiving_reads_each_local_store_shard():
         store_service=mooncake_store_worker.MooncakeStoreService(store),
         store_group_ids={0: 0},
         token_databases=[db],
-        block_size=16,
         tp_rank=0,
         ready_event=threading.Event(),
     )
@@ -2165,7 +2161,6 @@ def test_recv_thread_reads_the_store_chunks_of_each_key():
         store_service=mooncake_store_worker.MooncakeStoreService(store),
         store_group_ids={0: 0},
         token_databases=[db],
-        block_size=16,
         tp_rank=0,
         ready_event=threading.Event(),
     )
@@ -3810,7 +3805,7 @@ def test_store_sending_thread_retries_a_failed_prefix_with_the_next_job(failure)
     layout.register_kv_caches([tensor], num_blocks=3)
     full_db = ChunkedTokenDatabase(metadata, chunk_size=4, store_layout=layout)
     thread = _make_store_sending_thread(
-        store, token_databases=[full_db], block_size=8, enable_kv_event=True
+        store, token_databases=[full_db], enable_kv_event=True
     )
     thread.update_kv_event = MagicMock()  # type: ignore[method-assign]
     thread._saved_offset["r0"] = 8
@@ -3936,7 +3931,7 @@ def test_store_sending_thread_delta_saves_only_new_swa_boundary_chunks():
         lambda keys, addrs, sizes, replicate_config: [256] * len(keys)
     )
     thread = _make_store_sending_thread(
-        store, token_databases=_full_and_window_databases(), block_size=32
+        store, token_databases=_full_and_window_databases()
     )
 
     hs = [bytes([i + 1]) * 4 for i in range(8)]
@@ -3955,7 +3950,7 @@ def test_store_sending_thread_kv_events_use_group_chunk_metadata():
     store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
     store.batch_put_from_multi_buffers.return_value = [256, 256]
     thread = _make_store_sending_thread(
-        store, token_databases=_full_and_window_databases(), block_size=32
+        store, token_databases=_full_and_window_databases()
     )
     thread.enable_kv_event = True
 

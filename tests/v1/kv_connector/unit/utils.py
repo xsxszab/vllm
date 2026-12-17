@@ -29,9 +29,10 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-    KVStoreConnector,
     LookupResult,
+    StoreLoadBackend,
     StoreLoadJob,
+    StoreSaveBackend,
     StoreSaveJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
@@ -61,6 +62,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_request_block_hasher,
@@ -82,6 +84,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheStage,
+    KVCacheViews,
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
@@ -91,6 +94,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.utils import allocate_kv_cache
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store import (
@@ -167,8 +171,28 @@ def assert_scheduler_empty(scheduler: Scheduler):
         assert block.ref_cnt == 0
 
 
+def allocate_kv_caches(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int,
+    device: str | None = None,
+) -> tuple[KVCacheConfig, KVCacheViews]:
+    """Place `kv_cache_groups` as the engine core does and allocate them as a
+    worker does, with the resolved layout of `vllm_config`."""
+    kv_cache_config = get_kv_cache_config_from_groups(
+        vllm_config, kv_cache_groups, num_blocks
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device(device or current_platform.device_type),
+        vllm_config.cache_config.get_resolved_kv_cache_layout(),
+    )
+    return kv_cache_config, kv_caches
+
+
 def create_vllm_config(
     model: str = "facebook/opt-125m",
+    revision: str | None = None,
     max_num_seqs: int = 16,
     max_num_batched_tokens: int = 64,
     block_size: int = 16,
@@ -189,7 +213,11 @@ def create_vllm_config(
 ) -> VllmConfig:
     """Initialize VllmConfig For Testing."""
     model_config = ModelConfig(
-        model=model, dtype=dtype, seed=42, hf_overrides=hf_overrides or {}
+        model=model,
+        revision=revision,
+        dtype=dtype,
+        seed=42,
+        hf_overrides=hf_overrides or {},
     )
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
@@ -777,7 +805,11 @@ class MockStoreKVConnector(MockKVConnector):
         )
 
     @property
-    def store_connector(self) -> "HeldKeysStore":
+    def store_load_backend(self) -> "HeldKeysStore":
+        return self._store
+
+    @property
+    def store_save_backend(self) -> "HeldKeysStore":
         return self._store
 
 
@@ -786,7 +818,7 @@ KVConnectorFactory.register_connector(
 )
 
 
-class HeldKeysStore(KVStoreConnector):
+class HeldKeysStore(StoreLoadBackend, StoreSaveBackend):
     """A KV store holding the keys of `held`, as (KV cache group id, end). It
     records the save jobs core sends (`saves`) and reports those listed in
     `finished_saves` finished."""
@@ -810,7 +842,6 @@ class HeldKeysStore(KVStoreConnector):
         self.evictions: list[set[tuple[int, int]] | None] = []
         # The keys of the last lookup, as (group id, start, end).
         self.asked: list[tuple[int, int, int]] = []
-        self.discarded: list[str] = []
         self._loads: list[StoreLoadJob] = []
 
     def prefetch(self, request_id, keys):
@@ -843,9 +874,6 @@ class HeldKeysStore(KVStoreConnector):
         loads, self._loads = self._loads, []
         return loads
 
-    def discard_lookup(self, request_id):
-        self.discarded.append(request_id)
-
     @property
     def saves_prefill(self) -> bool:
         return self._saves_prefill
@@ -863,7 +891,7 @@ class HeldKeysStore(KVStoreConnector):
 
 
 def make_store_load_planner(
-    store: KVStoreConnector,
+    store: StoreLoadBackend,
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig | None = None,
 ) -> StoreLoadPlanner:

@@ -90,7 +90,8 @@ class MockConnector(KVConnectorBase_V1):
             cls._supports_divergent_local_hybrid_hits
         )
         mock.supports_transfer_polling = False
-        mock.store_connector = None
+        mock.store_load_backend = None
+        mock.store_save_backend = None
         # Override just build_kv_connector_stats
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None
@@ -366,6 +367,10 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     @property
     def load_range_alignment(self):
         return self.options.get("alignment")
+
+    @property
+    def loads_planned_by_core(self):
+        return self.options.get("core_planned", False)
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.lookups.append(num_computed_tokens)
@@ -1103,6 +1108,28 @@ def test_range_failure_before_completion_is_sticky(abort, failed_source):
     for child in children:
         child.completions = KVConnectorTransferResults()
     assert worker.get_transfer_results({"req"}) == KVConnectorTransferResults()
+
+
+@pytest.mark.cpu_test
+def test_range_passes_on_results_of_loads_core_planned():
+    """A store's results reach the scheduler even after a P/D load of the same
+    request, e.g. a reload from the store after preemption."""
+    worker = _range_connector([{}, {"core_planned": True}], role=KVConnectorRole.WORKER)
+    worker.bind_connector_metadata(
+        MultiKVConnectorMetadata(
+            metadata=(KVConnectorMetadata(), KVConnectorMetadata()),
+            pending_async_loads={"req": (0,)},
+        )
+    )
+    pd, store = worker.sub_connectors
+    for child, results in [
+        (pd, KVConnectorTransferResults(finished_recving={"req"})),
+        (store, KVConnectorTransferResults(failed_recving={"req"})),
+        (store, KVConnectorTransferResults(finished_recving={"req"})),
+    ]:
+        child.completions = results
+        assert worker.get_transfer_results(set()) == results
+        child.completions = KVConnectorTransferResults()
 
 
 @pytest.mark.parametrize("load_policy", [None, "range_aware"])
@@ -2165,6 +2192,8 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "update_state_after_alloc_for_range",
         # MultiConnector coordinates range loaders, but is not itself one.
         "get_loadable_window_group_ids",
+        # MultiConnector plans its own loads; core plans only a store child's.
+        "loads_planned_by_core",
     }
 
     assert not mc.supports_load_range

@@ -4,7 +4,7 @@
 
 Core decides what a request can load with its own prefix-cache rules, run over
 the scheduler's local hit and the store's keys after it; the store only answers
-which keys it holds (`KVStoreConnector`).
+which keys it holds (`StoreLoadBackend`).
 """
 
 from bisect import bisect_left, bisect_right
@@ -15,14 +15,17 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKeys,
-    KVStoreConnector,
     LookupResult,
+    StoreLoadBackend,
     StoreLoadJob,
 )
 from vllm.utils.math_utils import cdiv, round_down, round_up
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import CachedBlockLookup
-from vllm.v1.core.kv_cache_coordinator import find_prefix_cache_hit
+from vllm.v1.core.kv_cache_coordinator import (
+    find_prefix_cache_hit,
+    ordered_prefix_lookup_groups,
+)
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashList,
@@ -31,7 +34,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, prefix_lookup_groups
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
@@ -99,7 +102,6 @@ class _Answers:
         gone: set[tuple[int, int]],
         downward_closed_group_ids: frozenset[int],
     ):
-        assert len(results) == len(keys)
         self.results = results
         self._groups: dict[int, _GroupAnswers] = {}
         offset = 0
@@ -130,16 +132,16 @@ class _Answers:
         `end`: that prefix's own key if the store holds it, else in a
         downward-closed group the shortest held key past it in its block,
         which holds the prefix too."""
-        group = self._groups.get(group_id)
-        if group is None:
-            return None
+        group = self._groups[group_id]
         if end in group.held:
             return end
+        if not group.downward_closed:
+            return None
         ends = group.ends
         i = bisect_left(ends, end)
-        if not group.downward_closed or i == len(ends) or ends[i] != end:
+        if i == len(ends) or ends[i] != end:
             return None
-        last = (end - 1) // group.block_size * group.block_size + group.block_size
+        last = round_up(end, group.block_size)
         return next(
             (e for e in ends[i + 1 : bisect_right(ends, last)] if e in group.held),
             None,
@@ -148,14 +150,13 @@ class _Answers:
     def held_blocks(self, group_id: int, first_block: int, max_blocks: int) -> int:
         """How many of group `group_id`'s blocks in a row from block
         `first_block` on the store holds the key of, at most `max_blocks`."""
-        group = self._groups.get(group_id)
-        if group is None:
-            return 0
+        group = self._groups[group_id]
+        held, block_size = group.held, group.block_size
         num_blocks = 0
-        end = (first_block + 1) * group.block_size
-        while num_blocks < max_blocks and end in group.held:
+        end = (first_block + 1) * block_size
+        while num_blocks < max_blocks and end in held:
             num_blocks += 1
-            end += group.block_size
+            end += block_size
         return num_blocks
 
     def pending(self, group_id: int, ends: list[int]) -> bool:
@@ -197,9 +198,7 @@ class _StoreView(CachedBlockLookup):
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:
-        end = self._ends.get(block_hash)
-        if end is None:
-            return None
+        end = self._ends[block_hash]
         if end <= self._num_local_tokens:
             return [_LOCAL_BLOCK] * len(kv_cache_group_ids)
         for group_id in kv_cache_group_ids:
@@ -234,12 +233,12 @@ class StoreLoadPlanner:
     """Plans a request's loads from one store with core's prefix-cache rules.
 
     Held by the scheduler for the connector's store side
-    (`KVConnectorBase_V1.store_connector`).
+    (`KVConnectorBase_V1.store_load_backend`).
     """
 
     def __init__(
         self,
-        store: KVStoreConnector,
+        store: StoreLoadBackend,
         kv_cache_config: KVCacheConfig,
         vllm_config: "VllmConfig",
     ):
@@ -253,18 +252,14 @@ class StoreLoadPlanner:
             resolve_dcp_kv_block_size(group, dcp_size) for group in groups
         )
         # Stores hold the transferable groups; the others are rebuilt from them
-        # after a load. An external hit must cover every block its allocation
-        # restores.
+        # after a load.
         self._store_group_ids = kv_cache_config.prefix_cacheable_group_ids
         store_group_ids = set(self._store_group_ids)
         self._lookup_groups = [
             group._replace(
-                manager_config=group.manager_cls.external_hit_config(
-                    group.manager_config
-                ),
-                group_ids=[i for i in group.group_ids if i in store_group_ids],
+                group_ids=[i for i in group.group_ids if i in store_group_ids]
             )
-            for group in prefix_lookup_groups(groups)
+            for group in ordered_prefix_lookup_groups(groups)
             if not store_group_ids.isdisjoint(group.group_ids)
         ]
         # Full attention is downward-closed: a key holds every shorter prefix
@@ -417,10 +412,13 @@ class StoreLoadPlanner:
         ):
             group_block_ids = block_ids[group_id]
             ids = [group_block_ids[(end - 1) // block_size] for end in ends]
-            # A group may not keep every block of the hit, e.g. a sliding
-            # window's blocks that the allocation skipped.
-            kept = [end for end, i in zip(ends, ids) if i != NULL_BLOCK_ID]
-            key_block_ids += [i for i in ids if i != NULL_BLOCK_ID]
+            kept = ends
+            if NULL_BLOCK_ID in ids:
+                # A group may not keep every block of the hit, e.g. a sliding
+                # window's blocks that the allocation skipped.
+                kept = [end for end, i in zip(ends, ids) if i != NULL_BLOCK_ID]
+                ids = [i for i in ids if i != NULL_BLOCK_ID]
+            key_block_ids += ids
             if kept:
                 group_ids.append(group_id)
                 block_sizes.append(block_size)

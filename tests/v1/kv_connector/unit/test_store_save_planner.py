@@ -51,7 +51,7 @@ def _scheduler(
     scheduler = create_scheduler(
         vllm_config, kv_cache_config=kv_cache_config, **scheduler_kwargs
     )
-    store = scheduler.connector.store_connector
+    store = scheduler.connector.store_save_backend
     assert isinstance(store, HeldKeysStore)
     return scheduler, store
 

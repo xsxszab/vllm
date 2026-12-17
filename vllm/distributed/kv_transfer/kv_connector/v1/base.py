@@ -60,7 +60,8 @@ if TYPE_CHECKING:
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
     from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-        KVStoreConnector,
+        StoreLoadBackend,
+        StoreSaveBackend,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
@@ -71,7 +72,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 # s_tensor_list, d_tensor_list, s_indices, d_indices, direction
@@ -264,11 +265,23 @@ class KVConnectorBase_V1(ABC):
         return self._kv_transfer_config.is_kv_producer
 
     @property
-    def store_connector(self) -> "KVStoreConnector | None":
+    def store_load_backend(self) -> "StoreLoadBackend | None":
         """The KV store side of this connector's scheduler role, if any.
         Core plans its loads (`StoreLoadPlanner`) for the requests this
         connector loads nothing for."""
         return None
+
+    @property
+    def store_save_backend(self) -> "StoreSaveBackend | None":
+        """The KV store side of this connector's scheduler role that core
+        plans saves for (`StoreSavePlanner`), if any."""
+        return None
+
+    @property
+    def loads_planned_by_core(self) -> bool:
+        """Whether core plans every load this connector runs, through its
+        `store_load_backend`, rather than the connector's own lookup."""
+        return False
 
     @property
     def has_unordered_loads(self) -> bool:
@@ -400,12 +413,14 @@ class KVConnectorBase_V1(ABC):
         """
         return self._connector_metadata is not None
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         """Initialize with the KV caches. Useful for pre-registering the
         KV Caches in the KVConnector (e.g. for NIXL).
 
         Args:
-            kv_caches: dictionary of layer names, kv cache
+            kv_caches: the per-layer cache views by layer name, with the
+                memory they view (`memory`): what to register and where each
+                layer's pages are in it.
 
         """
         return

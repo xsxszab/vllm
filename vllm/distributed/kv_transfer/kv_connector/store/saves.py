@@ -4,7 +4,7 @@
 
 Core decides which of a request's keys a store saves and when, with its own
 prefix-cache rules, and holds the GPU blocks until the store has read them;
-the store only copies (`KVStoreConnector.save`).
+the store only copies (`StoreSaveBackend.save`).
 """
 
 import sys
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKeys,
-    KVStoreConnector,
+    StoreSaveBackend,
     StoreSaveJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -59,15 +59,15 @@ class StoreSavePlanner:
     """Plans a request's saves to one store with core's prefix-cache rules.
 
     Held by the scheduler for the connector's store side
-    (`KVConnectorBase_V1.store_connector`). A request saves the KV it computes
+    (`KVConnectorBase_V1.store_save_backend`). A request saves the KV it computes
     while it prefills and while it decodes, as far as the store saves each
-    (`KVStoreConnector.saves_prefill`, `KVStoreConnector.saves_decode`).
+    (`StoreSaveBackend.saves_prefill`, `StoreSaveBackend.saves_decode`).
     """
 
     @classmethod
     def create(
         cls,
-        store: KVStoreConnector,
+        store: StoreSaveBackend,
         kv_cache_config: KVCacheConfig,
         vllm_config: "VllmConfig",
         kv_cache_manager: "KVCacheManager",
@@ -79,7 +79,7 @@ class StoreSavePlanner:
 
     def __init__(
         self,
-        store: KVStoreConnector,
+        store: StoreSaveBackend,
         kv_cache_config: KVCacheConfig,
         vllm_config: "VllmConfig",
         kv_cache_manager: "KVCacheManager",

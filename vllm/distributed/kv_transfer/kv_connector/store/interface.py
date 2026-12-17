@@ -105,7 +105,7 @@ class StoreSaveJob:
     """KV to copy from a request's GPU blocks into a store: `block_ids[i]` is
     the GPU block of `keys[i]` in its group, or the null block if the request
     no longer holds it. Core keeps the blocks until the store reports the job
-    finished (`KVStoreConnector.take_finished_saves`).
+    finished (`StoreSaveBackend.take_finished_saves`).
 
     A prefix job (`tokens` set) saves the request's prefix up to
     `tokens.stop`: its keys are every key of that prefix a later hit can read,
@@ -130,8 +130,10 @@ class LookupResult(enum.Enum):
     """Not known yet."""
 
 
-class KVStoreConnector(ABC):
-    """Scheduler side of a KV store.
+class StoreLoadBackend(ABC):
+    """Scheduler side of a KV store that `StoreLoadPlanner` loads from.
+
+    An internal interface, not a stable API for out-of-tree stores.
 
     Core calls these methods on the engine thread, so scheduling waits while
     one runs. Keys come with the request's chained hashes
@@ -191,10 +193,13 @@ class KVStoreConnector(ABC):
         source loads its tokens, or it finished. Keys that `prepare_load` kept
         stay kept. Repeated calls are safe."""
 
-    @property
-    def loads(self) -> bool:
-        """Whether core looks up and loads keys from the store."""
-        return True
+
+class StoreSaveBackend(ABC):
+    """Scheduler side of a KV store that `StoreSavePlanner` saves to.
+
+    An internal interface, not a stable API for out-of-tree stores. Core calls
+    these methods on the engine thread.
+    """
 
     @property
     def saves_prefill(self) -> bool:

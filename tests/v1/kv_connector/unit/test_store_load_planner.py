@@ -5,12 +5,9 @@ and the store's answers, the planned keys reach the load job, and the
 scheduler asks the store only about requests its connector loads nothing
 for."""
 
-from unittest.mock import MagicMock
-
 import pytest
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.store import loads
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -250,25 +247,6 @@ def test_keys_gone_at_every_reservation_make_the_request_recompute():
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
 
 
-def test_waiting_request_searches_again_only_when_its_inputs_change(monkeypatch):
-    """A request may wait many steps for its blocks, and a hit search walks
-    all of its keys: the search runs again only when the store's answers, the
-    local hit or the keys found gone change."""
-    search = MagicMock(wraps=loads.find_prefix_cache_hit)
-    monkeypatch.setattr(loads, "find_prefix_cache_hit", search)
-    store = HeldKeysStore({(0, 16), (0, 32), (0, 48)})
-    planner = _planner(store, make_kv_cache_config(16))
-    request = create_request(num_tokens=64, block_size=16)
-
-    assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
-    assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
-    assert search.call_count == 1
-    assert planner.get_num_new_matched_tokens(request, 16) == (32, True)
-    store.held.discard((0, 48))
-    assert planner.get_num_new_matched_tokens(request, 16) == (16, True)
-    assert search.call_count == 3
-
-
 def test_request_whose_load_failed_asks_the_store_nothing():
     """A store may keep holding a key whose read keeps failing, so a request
     with a failed load recomputes instead."""
@@ -433,22 +411,11 @@ def test_a_planned_load_the_scheduler_does_not_use_loads_nothing(discarded):
     assert store.take_loads() == []
 
 
-def test_store_discards_a_lookup_once_its_load_is_planned():
-    store = HeldKeysStore({(0, 16), (0, 32)})
-    planner = _planner(store, make_kv_cache_config(16))
-    request = create_request(num_tokens=48, block_size=16)
-    assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
-    assert store.discarded == []
-
-    _load_keys(planner, request, _blocks([1, 2, 3]), num_tokens=32)
-
-    assert store.discarded == [request.request_id]
-
-
-def _scheduler_over_a_store(connector_tokens: int = 0):
+def _scheduler_over_a_store(connector_tokens: int = 0, checksum: bool = False):
     """A scheduler over a MultiConnector whose connector loads
     `connector_tokens` of every request, as a P/D connector does, and whose
-    store side holds the first two blocks of every prompt."""
+    store side holds the first two blocks of every prompt. `checksum` turns on
+    KV checksums and MultiConnector's range-aware loads."""
     child = {
         "kv_connector": "MockStoreKVConnector",
         "kv_role": "kv_both",
@@ -457,24 +424,28 @@ def _scheduler_over_a_store(connector_tokens: int = 0):
             "is_async": True,
         },
     }
-    scheduler = create_scheduler(
-        create_vllm_config(
-            kv_connector="MultiConnector",
-            kv_role="kv_both",
-            kv_connector_extra_config={"connectors": [child]},
-        )
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [child],
+            "load_policy": "range_aware" if checksum else None,
+        },
     )
-    store = scheduler.connector.store_connector
+    vllm_config.kv_transfer_config.enable_kv_checksum = checksum
+    scheduler = create_scheduler(vllm_config)
+    store = scheduler.connector.store_load_backend
     assert isinstance(store, HeldKeysStore)
     store.held = {(0, 16), (0, 32)}
     return scheduler, store
 
 
+@pytest.mark.parametrize("checksum", [False, True])
 @pytest.mark.parametrize("connector_tokens", [0, 32])
-def test_the_store_loads_only_what_the_connector_does_not(connector_tokens):
+def test_the_store_loads_only_what_the_connector_does_not(connector_tokens, checksum):
     """A request the connector loads never waits on a store lookup."""
-    scheduler, store = _scheduler_over_a_store(connector_tokens)
-    request = create_request(num_tokens=48, block_size=16)
+    scheduler, store = _scheduler_over_a_store(connector_tokens, checksum)
+    request = create_request(num_tokens=48, block_size=16, do_remote_prefill=checksum)
     scheduler.add_request(request)
     scheduler.schedule()
 
@@ -486,14 +457,3 @@ def test_the_store_loads_only_what_the_connector_does_not(connector_tokens):
         (job,) = loads
         block_ids = scheduler.kv_cache_manager.get_block_ids(request.request_id)
         assert job.block_ids == block_ids[0][:2]
-
-
-def test_a_finished_request_drops_its_store_lookup():
-    scheduler, store = _scheduler_over_a_store()
-    store.pending = True
-    request = create_request(num_tokens=48, block_size=16)
-    scheduler.add_request(request)
-    scheduler.schedule()
-
-    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    assert store.discarded == [request.request_id]

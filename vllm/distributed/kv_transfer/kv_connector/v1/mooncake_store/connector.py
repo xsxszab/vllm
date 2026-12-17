@@ -207,11 +207,12 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         save_decode_cache = extra_config.get("save_decode_cache", False)
+        self._enable_lookup = extra_config.get("enable_lookup", True)
         # Capacity-only: contributes its segment to the store pool but transfers
         # no KV, so the KV-cache-shape invariants below cannot be reached.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
-            and not extra_config.get("enable_lookup", True)
+            and not self._enable_lookup
             and not save_decode_cache
         )
         if not self._capacity_only:
@@ -255,8 +256,16 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # ============================================================
 
     @property
-    def store_connector(self) -> MooncakeKVStore | None:
+    def store_load_backend(self) -> MooncakeKVStore | None:
+        return self._kv_store if self._enable_lookup else None
+
+    @property
+    def store_save_backend(self) -> MooncakeKVStore | None:
         return self._kv_store
+
+    @property
+    def loads_planned_by_core(self) -> bool:
+        return True
 
     def get_num_new_matched_tokens(
         self,

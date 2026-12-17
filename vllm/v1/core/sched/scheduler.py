@@ -427,16 +427,16 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
-            if (store := self.connector.store_connector) is not None:
-                if store.loads:
-                    self.store_loads = StoreLoadPlanner(
-                        store, self.kv_cache_config, self.vllm_config
-                    )
+            if (store := self.connector.store_load_backend) is not None:
+                self.store_loads = StoreLoadPlanner(
+                    store, self.kv_cache_config, self.vllm_config
+                )
+            if (store := self.connector.store_save_backend) is not None:
                 self.store_saves = StoreSavePlanner.create(
                     store, self.kv_cache_config, self.vllm_config, self.kv_cache_manager
                 )
         self.kv_checksum = KVChecksumScheduler.create(
-            self.vllm_config, self.kv_cache_manager, self.connector
+            self.vllm_config, self.kv_cache_manager, self._external_cache_hit_sources
         )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
@@ -1073,6 +1073,9 @@ class Scheduler(SchedulerInterface):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            self.kv_cache_manager.evict_uncomputed_blocks(
+                                preempted_req_id, preempted_req.num_computed_tokens
+                            )
                             if preempted_encoder_inputs:
                                 del scheduled_encoder_inputs[preempted_req_id]
                                 # Restore encoder compute budget if the preempted
@@ -3044,9 +3047,11 @@ class Scheduler(SchedulerInterface):
                     )
                 )
 
-        # KV Connector: update state for finished KV Transfers.
-        if kv_connector_output:
-            self._update_from_kv_xfer_finished(kv_connector_output)
+        # Drain scheduler-side KV completions when TP=1 returns None on 0-token steps.
+        if self.connector is not None:
+            self._update_from_kv_xfer_finished(
+                kv_connector_output or KVConnectorOutput()
+            )
 
         # EC Connector: update state from worker-side EC connector output.
         if self.ec_connector is not None and ec_connector_output:

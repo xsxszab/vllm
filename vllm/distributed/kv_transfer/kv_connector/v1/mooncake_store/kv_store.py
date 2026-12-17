@@ -9,9 +9,10 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKeys,
-    KVStoreConnector,
     LookupResult,
+    StoreLoadBackend,
     StoreLoadJob,
+    StoreSaveBackend,
     StoreSaveJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
-class MooncakeKVStore(KVStoreConnector):
+class MooncakeKVStore(StoreLoadBackend, StoreSaveBackend):
     """Answers which keys Mooncake Store holds, through worker rank 0, which
     owns the store client, and sends loads and saves to the workers with the
     next step's connector metadata.
@@ -45,7 +46,6 @@ class MooncakeKVStore(KVStoreConnector):
         assert vllm_config.kv_transfer_config is not None
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self._client = client
-        self._loads_enabled = extra_config.get("enable_lookup", True)
         self._saves_prefill = vllm_config.kv_transfer_config.kv_role != "kv_consumer"
         self._saves_decode = extra_config.get("save_decode_cache", False)
         self._non_block = extra_config.get("lookup_async", False)
@@ -65,10 +65,6 @@ class MooncakeKVStore(KVStoreConnector):
         # Job id -> ranks yet to finish it.
         self._unfinished_saves: dict[int, int] = {}
         self._finished_saves: list[int] = []
-
-    @property
-    def loads(self) -> bool:
-        return self._loads_enabled
 
     @property
     def saves_prefill(self) -> bool:
@@ -92,7 +88,8 @@ class MooncakeKVStore(KVStoreConnector):
         if self._lookup_mode == LOOKUP_MODE:
             # The lookup already leased the keys.
             return [True] * len(keys)
-        return self._client.lease(request_id, keys, non_block=self._non_block)
+        kept = self._client.lease(request_id, keys, non_block=self._non_block)
+        return None if kept is None else [r is LookupResult.HIT for r in kept]
 
     def load(self, job: StoreLoadJob) -> None:
         self._loads.append(job)

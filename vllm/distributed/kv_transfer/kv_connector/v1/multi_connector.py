@@ -44,12 +44,13 @@ from vllm.v1.outputs import KVConnectorOutput
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
     from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-        KVStoreConnector,
+        StoreLoadBackend,
+        StoreSaveBackend,
     )
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -247,6 +248,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         self._range_load = load_policy == "range_aware"
+        # Core plans these children's loads; their results pass through as is.
+        self._core_planned_loads = {
+            i for i, c in enumerate(self._connectors) if c.loads_planned_by_core
+        }
         self._scheduler_block_size = None
         if self._range_load:
             self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
@@ -332,8 +337,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return any(c.has_unordered_loads for c in self._connectors)
 
     @property
-    def store_connector(self) -> "KVStoreConnector | None":
-        stores = [s for c in self._connectors if (s := c.store_connector) is not None]
+    def store_load_backend(self) -> "StoreLoadBackend | None":
+        stores = [
+            s for c in self._connectors if (s := c.store_load_backend) is not None
+        ]
+        assert len(stores) <= 1, "At most one sub-connector can be a KV store"
+        return stores[0] if stores else None
+
+    @property
+    def store_save_backend(self) -> "StoreSaveBackend | None":
+        stores = [
+            s for c in self._connectors if (s := c.store_save_backend) is not None
+        ]
         assert len(stores) <= 1, "At most one sub-connector can be a KV store"
         return stores[0] if stores else None
 
@@ -397,7 +412,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return ret
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         for c in self._connectors:
             c.register_kv_caches(kv_caches)
 
@@ -542,7 +557,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for i, c in enumerate(self._connectors):
             child_results = c.get_transfer_results(finished_req_ids)
             results.kv_checksums.update(child_results.kv_checksums)
-            if not self._range_load:
+            if not self._range_load or i in self._core_planned_loads:
                 results.finished_recving.update(child_results.finished_recving)
                 results.failed_recving.update(child_results.failed_recving)
             else:
