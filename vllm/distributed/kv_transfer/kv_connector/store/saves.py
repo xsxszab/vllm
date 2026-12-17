@@ -9,7 +9,7 @@ the store only copies (`StoreSaveBackend.save`).
 
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import compress
 from typing import TYPE_CHECKING
 
@@ -98,19 +98,10 @@ class StoreSavePlanner:
             group_id: resolve_dcp_kv_block_size(groups[group_id], dcp_size)
             for group_id in group_ids
         }
-        # Groups saved by position, with the policy an external hit on them
-        # follows; Mamba groups save only the states the KV cache manager
-        # hands off.
+        # Groups saved by position; Mamba groups save only the states the KV
+        # cache manager hands off.
         self._prefix_groups = [
-            (
-                group_id,
-                replace(
-                    group,
-                    manager_config=group.manager_cls.external_hit_config(
-                        group.manager_config
-                    ),
-                ),
-            )
+            (group_id, group)
             for group_id, group in zip(
                 group_ids, kv_cache_config.prefix_cacheable_groups
             )
