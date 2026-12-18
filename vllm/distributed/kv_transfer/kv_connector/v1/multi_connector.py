@@ -13,6 +13,11 @@ from vllm.config import VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    StoreLoadBackend,
+    StoreSaveBackend,
+    SupportsStorePlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
     KVConnectorBase_V1,
@@ -43,10 +48,6 @@ from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
-    from vllm.distributed.kv_transfer.kv_connector.store.interface import (
-        StoreLoadBackend,
-        StoreSaveBackend,
-    )
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -182,7 +183,7 @@ class MultiKVConnectorPromMetrics(KVConnectorPromMetrics):
                 prom_metrics.observe(stats_data, engine_idx)
 
 
-class MultiConnector(KVConnectorBase_V1, SupportsHMA):
+class MultiConnector(KVConnectorBase_V1, SupportsHMA, SupportsStorePlanner):
     """A wrapper for using multiple KVConnectors at the same time.
 
     The default logic is:
@@ -250,7 +251,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._range_load = load_policy == "range_aware"
         # Core plans these children's loads; their results pass through as is.
         self._core_planned_loads = {
-            i for i, c in enumerate(self._connectors) if c.loads_planned_by_core
+            i
+            for i, c in enumerate(self._connectors)
+            if isinstance(c, SupportsStorePlanner) and c.loads_planned_by_core
         }
         self._scheduler_block_size = None
         if self._range_load:
@@ -337,17 +340,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return any(c.has_unordered_loads for c in self._connectors)
 
     @property
-    def store_load_backend(self) -> "StoreLoadBackend | None":
+    def store_load_backend(self) -> StoreLoadBackend | None:
         stores = [
-            s for c in self._connectors if (s := c.store_load_backend) is not None
+            s
+            for c in self._connectors
+            if isinstance(c, SupportsStorePlanner)
+            and (s := c.store_load_backend) is not None
         ]
         assert len(stores) <= 1, "At most one sub-connector can be a KV store"
         return stores[0] if stores else None
 
     @property
-    def store_save_backend(self) -> "StoreSaveBackend | None":
+    def store_save_backend(self) -> StoreSaveBackend | None:
         stores = [
-            s for c in self._connectors if (s := c.store_save_backend) is not None
+            s
+            for c in self._connectors
+            if isinstance(c, SupportsStorePlanner)
+            and (s := c.store_save_backend) is not None
         ]
         assert len(stores) <= 1, "At most one sub-connector can be a KV store"
         return stores[0] if stores else None
@@ -557,6 +566,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for i, c in enumerate(self._connectors):
             child_results = c.get_transfer_results(finished_req_ids)
             results.kv_checksums.update(child_results.kv_checksums)
+            results.failed_sync_recving.update(child_results.failed_sync_recving)
             if not self._range_load or i in self._core_planned_loads:
                 results.finished_recving.update(child_results.finished_recving)
                 results.failed_recving.update(child_results.failed_recving)

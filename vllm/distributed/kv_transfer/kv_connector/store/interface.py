@@ -222,3 +222,29 @@ class StoreSaveBackend(ABC):
     def take_finished_saves(self) -> Iterable[int]:
         """The ids of the jobs every worker has finished, saved or not, since
         the last call. Core frees their blocks."""
+
+
+class SupportsStorePlanner(ABC):
+    """A V1 connector whose KV store side core plans loads and saves for
+    (`StoreLoadPlanner`, `StoreSavePlanner`).
+
+    An internal interface, not a stable API for out-of-tree connectors.
+    """
+
+    @property
+    @abstractmethod
+    def store_load_backend(self) -> StoreLoadBackend | None:
+        """The store side of this connector's scheduler role, or None. Core
+        plans its loads for the requests the connector loads nothing for."""
+
+    @property
+    def store_save_backend(self) -> StoreSaveBackend | None:
+        """The store side of this connector's scheduler role that core plans
+        saves for, or None."""
+        return None
+
+    @property
+    def loads_planned_by_core(self) -> bool:
+        """Whether core plans every load this connector runs, through its
+        `store_load_backend`, rather than the connector's own lookup."""
+        return False

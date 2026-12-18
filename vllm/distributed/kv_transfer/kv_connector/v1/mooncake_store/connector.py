@@ -26,6 +26,9 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
     KVConnectorKVEvents,
 )
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    SupportsStorePlanner,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -53,7 +56,7 @@ from .data import MooncakeStoreConnectorMetadata, MooncakeStoreWorkerMetadata
 from .kv_store import MooncakeKVStore
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
-from .worker import MooncakeStoreWorker
+from .worker import MooncakeStoreWorker, _is_mla_group
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -124,7 +127,7 @@ class MooncakeStoreKVEvents(KVConnectorKVEvents):
         return f"<MooncakeStoreKVEvents events={self.get_all_events()}>"
 
 
-class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA, SupportsStorePlanner):
     """KV connector using MooncakeDistributedStore as shared KV pool."""
 
     @classmethod
@@ -164,6 +167,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         from vllm.v1.core.single_type_kv_cache_manager import (
             CrossAttentionManager,
+            FullAttentionManager,
             MambaManager,
         )
 
@@ -173,8 +177,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "MooncakeStore requires at least one prefix-cacheable KV cache group"
             )
+        pcp = vllm_config.parallel_config.prefill_context_parallel_size
+        hybrid_pcp = len(store_group_ids) > 1 and pcp > 1
         for group_id in store_group_ids:
-            config = kv_cache_config.kv_cache_groups[group_id].manager_config
+            group = kv_cache_config.kv_cache_groups[group_id]
+            config = group.manager_config
             if issubclass(config.manager_cls, CrossAttentionManager):
                 unsupported.append(f"group {group_id}: cross-attention")
             params = config.params
@@ -183,9 +190,17 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 and not params.enable_prefix_caching
             ):
                 unsupported.append(f"group {group_id}: Mamba without prefix caching")
-        pcp = vllm_config.parallel_config.prefill_context_parallel_size
-        if len(store_group_ids) > 1 and pcp > 1:
-            unsupported.append(f"PCP > 1 (pcp={pcp}) with hybrid attention")
+            if hybrid_pcp and not (
+                _is_mla_group(group)
+                and (
+                    issubclass(config.manager_cls, FullAttentionManager)
+                    or not group.dcp_sharded
+                )
+            ):
+                unsupported.append(
+                    f"group {group_id}: PCP > 1 (pcp={pcp}) "
+                    "requires full or replicated sliding-window MLA"
+                )
         if unsupported:
             raise ValueError(
                 "MooncakeStoreConnector does not support: " + "; ".join(unsupported)

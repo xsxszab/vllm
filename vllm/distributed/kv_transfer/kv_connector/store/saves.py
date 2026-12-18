@@ -59,7 +59,7 @@ class StoreSavePlanner:
     """Plans a request's saves to one store with core's prefix-cache rules.
 
     Held by the scheduler for the connector's store side
-    (`KVConnectorBase_V1.store_save_backend`). A request saves the KV it computes
+    (`SupportsStorePlanner.store_save_backend`). A request saves the KV it computes
     while it prefills and while it decodes, as far as the store saves each
     (`StoreSaveBackend.saves_prefill`, `StoreSaveBackend.saves_decode`).
     """
