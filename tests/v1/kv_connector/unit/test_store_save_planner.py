@@ -7,7 +7,10 @@ them."""
 import pytest
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreSaveJob
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    StoreSaveJob,
+    SupportsStorePlanner,
+)
 from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
@@ -51,8 +54,8 @@ def _scheduler(
     scheduler = create_scheduler(
         vllm_config, kv_cache_config=kv_cache_config, **scheduler_kwargs
     )
-    assert scheduler.store_saves is not None
-    store = scheduler.store_saves.store
+    assert isinstance(scheduler.connector, SupportsStorePlanner)
+    store = scheduler.connector.store_save_backend
     assert isinstance(store, HeldKeysStore)
     return scheduler, store
 
@@ -302,7 +305,7 @@ def test_handed_off_states_are_saved_by_phase(
     scheduler.add_request(request)
     for _ in range(17):
         _step(scheduler, store)
-    assert scheduler.store_saves is not None
+    assert isinstance(scheduler.connector, SupportsStorePlanner)
     assert len(request.block_hashes) == 4
 
     # One state at the prompt's checkpoint, one past the prompt.
